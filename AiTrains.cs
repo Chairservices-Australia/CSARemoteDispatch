@@ -227,9 +227,13 @@ namespace DvMod.RemoteDispatch
             if (consist == null || consist.Count == 0)
                 return null;
 
+            var itinerary = AiTimetable.Compose(random);
+            if (itinerary == null)
+                return null;
+
             var wanted = carSpawner.GetTotalCarLiveriesLength(consist, includeSeparationBetweenCars: true)
                 + SpawnMarginMeters;
-            var track = FindSpawnTrack(wanted, random);
+            var track = FindSpawnTrack(itinerary.originTrackId, wanted);
             if (track == null)
                 return null;
 
@@ -251,48 +255,145 @@ namespace DvMod.RemoteDispatch
                 return null;
 
             var id = "ai" + nextId++;
-            var train = new AiTrain(id, cars, new List<string>());
+            var train = new AiTrain(id, cars, itinerary.stops);
             active[id] = train;
             foreach (var car in cars.Where(car => car != null))
                 aiCarGuids.Add(car.CarGUID);
 
             Main.DebugLog(() =>
-                $"AI train {id} spawned on {TrackName(track)}: {cars.Count} cars");
+                $"AI train {id} spawned on {TrackName(track)}: {cars.Count} cars, "
+                + $"calling at {string.Join(", ", itinerary.stops.ToArray())}");
             CarUpdater.ForceCarRefresh();
             return train;
         }
 
-        /// A track long enough and empty enough to put a working on.
+        /// The rail behind a stop ID that this working will actually fit on.
         ///
-        /// Any free track in the world, for now, which is enough to spawn
-        /// against but not where a passenger train belongs. Choosing platforms
-        /// is the timetable's job and comes with it. It should also lean away
-        /// from busy yards when it does: a train moving through one wakes every
-        /// car on the chain of occupied tracks connected to it, which is the
-        /// largest avoidable cost these workings carry.
-        private static RailTrack? FindSpawnTrack(float wantedLength, System.Random random)
+        /// One ID can name several RailTrack objects - modded layouts routinely
+        /// duplicate an ID across the physical segments of one road - so the
+        /// longest free one is taken rather than the first.
+        private static RailTrack? FindSpawnTrack(string stopId, float wantedLength)
         {
-            var candidates = new List<RailTrack>();
-            foreach (var track in TrackCatalog.All)
+            RailTrack? best = null;
+            var bestLength = 0.0;
+            foreach (var track in RouteDestination.Goals(stopId))
             {
                 if (track == null)
                     continue;
                 var logic = track.LogicTrack();
-                if (logic == null || logic.length < wantedLength)
+                if (logic == null || logic.length < wantedLength || !logic.IsFree())
                     continue;
-                if (!logic.IsFree())
-                    continue;
-                candidates.Add(track);
+                if (logic.length > bestLength)
+                {
+                    best = track;
+                    bestLength = logic.length;
+                }
             }
-            if (candidates.Count == 0)
-                return null;
-            return candidates[random.Next(candidates.Count)];
+            return best;
         }
 
         private static string TrackName(RailTrack track)
         {
             var logic = track == null ? null : track.LogicTrack();
             return logic?.ID?.FullDisplayID ?? "unknown track";
+        }
+
+        // ----------------------------------------------------------------
+        // Keeping the roster
+        // ----------------------------------------------------------------
+
+        /// How long a working may exist before it is taken off the map whatever
+        /// it is doing. A working that cannot get past something - a player
+        /// parked across its road, a platform that never clears - would
+        /// otherwise sit there holding crossings for the rest of the session.
+        private const float MaxLifetimeSeconds = 45f * 60f;
+
+        /// Gap between spawns, so turning this on does not put every working on
+        /// the map in the same second.
+        private const float SpawnIntervalSeconds = 90f;
+        private const float RetrySpawnSeconds = 15f;
+
+        private static float nextSpawnTime;
+        private static readonly System.Random random = new System.Random();
+
+        /// One pass over the roster: retire what has finished, lay roads for
+        /// what has not got one, and top up to the wanted count.
+        ///
+        /// Called on a timer rather than every frame. Nothing here is urgent -
+        /// a working takes minutes to run - and the route table it reads is
+        /// itself only advanced once a second.
+        public static void Supervise()
+        {
+            if (!Enabled)
+            {
+                if (Count > 0)
+                    DespawnAll();
+                return;
+            }
+
+            foreach (var train in active.Values.ToList())
+            {
+                if (!train.Alive)
+                {
+                    // The cars went without us: deleted by the game, or taken
+                    // apart by a player. Drop the entry rather than keep a
+                    // working made of nothing.
+                    Despawn(train);
+                    continue;
+                }
+                if (Time.time - train.spawnedAt > MaxLifetimeSeconds)
+                {
+                    Main.DebugLog(() => $"AI train {train.id} timed out; removing");
+                    Despawn(train);
+                    continue;
+                }
+
+                if (string.IsNullOrEmpty(train.routeId))
+                {
+                    TryLayRoad(train);
+                    continue;
+                }
+
+                // Routing drops a road from the table once its last call has
+                // been made. That is the working's whole life: it has arrived
+                // where it was going, so it goes.
+                if (Routing.GetRoute(train.routeId) == null)
+                {
+                    Main.DebugLog(() => $"AI train {train.id} finished its cycle; removing");
+                    Despawn(train);
+                }
+            }
+
+            if (Count >= Mathf.Max(1, Main.settings.aiTrainsMax))
+                return;
+            if (Time.time < nextSpawnTime)
+                return;
+            // A spawn that found nowhere to go is retried sooner than one that
+            // worked. Platforms come free constantly, and waiting the full gap
+            // on a railway that happened to be busy for a moment would leave
+            // the map empty for far longer than intended.
+            nextSpawnTime = Time.time
+                + (Spawn(random) == null ? RetrySpawnSeconds : SpawnIntervalSeconds);
+        }
+
+        /// Lay the road a working runs. Failure is not fatal: the trainset may
+        /// not have finished forming, or the way may be blocked just now, and
+        /// the next pass tries again.
+        private static void TryLayRoad(AiTrain train)
+        {
+            var trainset = train.Trainset;
+            if (trainset == null || train.stops.Count == 0)
+                return;
+
+            var route = Routing.SetRoute(trainset, train.stops);
+            if (route.status == RouteStatus.Failed)
+            {
+                Main.DebugLog(() =>
+                    $"AI train {train.id} could not be given a road: {route.message}");
+                return;
+            }
+            train.routeId = route.id;
+            Main.DebugLog(() => $"AI train {train.id} took road {route.id}");
         }
 
         // ----------------------------------------------------------------
@@ -346,6 +447,8 @@ namespace DvMod.RemoteDispatch
             aiCarGuids.Clear();
             locoGroups = null;
             nextId = 1;
+            nextSpawnTime = 0f;
+            AiTimetable.Reset();
         }
 
         // ----------------------------------------------------------------

@@ -22,6 +22,7 @@ namespace DvMod.RemoteDispatch
             StartCoroutine(DeferredEventsCoro());
             StartCoroutine(Routing.RetryPendingCoroutine());
             StartCoroutine(SpeedSigns.DiscoveryCoroutine());
+            StartCoroutine(AiTrainsCoro());
             SceneManager.sceneLoaded += OnSceneLoaded;
             SceneManager.sceneUnloaded += OnSceneUnloaded;
             for (var i = 0; i < SceneManager.sceneCount; i++)
@@ -100,6 +101,21 @@ namespace DvMod.RemoteDispatch
                 // repeats the same work and increases contention with the
                 // multiplayer update loop without producing a visible update.
                 yield return wait;
+            }
+        }
+
+        /// Ambient passenger workings: retire the finished, top up the roster.
+        ///
+        /// Slow on purpose. Nothing here is urgent - a working runs for minutes
+        /// - and the route table it reads is itself only advanced once a
+        /// second, so a faster pass would only re-read the same answer.
+        private IEnumerator AiTrainsCoro()
+        {
+            var wait = WaitFor.Seconds(5f);
+            while (true)
+            {
+                yield return wait;
+                AiTrains.Supervise();
             }
         }
 

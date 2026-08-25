@@ -1,0 +1,305 @@
+using System.Collections.Generic;
+using System.Linq;
+using UnityEngine;
+
+namespace DvMod.RemoteDispatch
+{
+    /// Where ambient passenger workings call, and the itineraries they run.
+    ///
+    /// A working is a full cycle: it starts somewhere, calls at a few places in
+    /// turn and finishes, at which point it is taken off the map. Nothing here
+    /// creates a job, claims a job track or touches JobData - a working only
+    /// ever stands at a platform for a minute and moves on.
+    public static class AiTimetable
+    {
+        /// Track type suffixes as the game writes them in a track ID.
+        /// "GF-D5LP" is loading-passenger: the platform road that passenger
+        /// work is booked to, and the only place a passenger train belongs.
+        private const string LoadingPassenger = "LP";
+        private const string StoragePassenger = "SP";
+
+        /// Calls in one working, counting where it starts and where it
+        /// finishes. Kept short: every stop is another leg to plan, and a road
+        /// that calls everywhere spends its life stopping.
+        private const int MinCalls = 2;
+        private const int MaxCalls = 4;
+
+        /// Somewhere a passenger working can call.
+        public sealed class PassengerStation
+        {
+            public string yardId = "";
+
+            /// Platform roads, as route stop IDs. More than one is normal at a
+            /// large station and lets a working take whichever is clear.
+            public List<string> platforms = new List<string>();
+
+            /// Where a working may be put out of the way: the passenger storage
+            /// roads, or the platforms again when a station has none. Used for
+            /// starting and finishing, so a working is not born or deleted
+            /// standing in the way of somebody's job.
+            public List<string> sidings = new List<string>();
+
+            /// Roughly where this is, for choosing calls that lie along the way
+            /// rather than doubling back across the map.
+            public Vector3 position;
+        }
+
+        private static List<PassengerStation>? stations;
+
+        /// Every station a passenger working can call at. Built once: the
+        /// railway does not change while the world is loaded, and walking every
+        /// track in the world is not something to repeat on a timer.
+        public static IReadOnlyList<PassengerStation> Stations
+        {
+            get
+            {
+                if (stations == null)
+                    stations = BuildStations();
+                return stations;
+            }
+        }
+
+        public static void Reset() => stations = null;
+
+        private static List<PassengerStation> BuildStations()
+        {
+            var byYard = new Dictionary<string, PassengerStation>();
+
+            foreach (var track in TrackCatalog.All)
+            {
+                if (track == null)
+                    continue;
+                var logic = track.LogicTrack();
+                var id = logic?.ID;
+                if (id == null || string.IsNullOrEmpty(id.yardId))
+                    continue;
+
+                var type = TrackTypeOf(id.SignIDTrackPart);
+                if (type != LoadingPassenger && type != StoragePassenger)
+                    continue;
+
+                if (!byYard.TryGetValue(id.yardId, out var station))
+                {
+                    byYard[id.yardId] = station = new PassengerStation { yardId = id.yardId };
+                }
+                var stopId = id.FullDisplayID;
+                if (type == LoadingPassenger)
+                {
+                    if (!station.platforms.Contains(stopId))
+                        station.platforms.Add(stopId);
+                }
+                else if (!station.sidings.Contains(stopId))
+                {
+                    station.sidings.Add(stopId);
+                }
+                station.position = track.transform.position - WorldMover.currentMove;
+            }
+
+            // Passenger Jobs' rural platforms are stations in their own right.
+            // They carry no TrackID of their own, so they are addressed by the
+            // regional prefix the router already understands.
+            foreach (var id in Stations_RegionalIds())
+            {
+                if (byYard.ContainsKey(id))
+                    continue;
+                if (!DvMod.RemoteDispatch.Stations.TryRegionalStation(id, out var tracks, out var center)
+                    || tracks.Count == 0)
+                    continue;
+                var stopId = RouteDestination.RegionalPrefix + id;
+                byYard[id] = new PassengerStation
+                {
+                    yardId = id,
+                    platforms = new List<string> { stopId },
+                    sidings = new List<string>(),
+                    position = new Vector3((float)center.x, 0f, (float)center.z),
+                };
+            }
+
+            var result = byYard.Values.Where(station => station.platforms.Count > 0).ToList();
+            Main.DebugLog(() => "AI trains: " + result.Count
+                + " passenger station(s): " + string.Join(", ",
+                    result.Select(station => station.yardId).ToArray()));
+            return result;
+        }
+
+        private static List<string> Stations_RegionalIds()
+        {
+            try
+            {
+                return DvMod.RemoteDispatch.Stations.RegionalStationIds();
+            }
+            catch
+            {
+                return new List<string>();
+            }
+        }
+
+        /// The type letters at the end of a track ID's track part - "5LP" is
+        /// LP. Read from the public display form rather than the private field
+        /// behind it, so this does not depend on how the ID is stored.
+        private static string TrackTypeOf(string signIdTrackPart)
+        {
+            if (string.IsNullOrEmpty(signIdTrackPart))
+                return "";
+            var start = signIdTrackPart.Length;
+            while (start > 0 && char.IsLetter(signIdTrackPart[start - 1]))
+                start--;
+            return signIdTrackPart.Substring(start);
+        }
+
+        /// One working's itinerary: where it starts, and every call after that.
+        public sealed class Itinerary
+        {
+            /// The road the train is put on, which is not a call - it is
+            /// already there.
+            public string originTrackId = "";
+            public string originYardId = "";
+
+            /// Everything it then runs to, in order. The last is where it
+            /// finishes and is taken off the map.
+            public List<string> stops = new List<string>();
+
+            public List<string> yardIds = new List<string>();
+        }
+
+        /// Make up a working: a start, a few calls along the way, and an end.
+        ///
+        /// Calls after the first are chosen for lying further along than the one
+        /// before, measured from the start, so a working reads as going
+        /// somewhere rather than wandering between neighbours.
+        public static Itinerary? Compose(System.Random random)
+        {
+            var all = Stations;
+            if (all.Count < 2)
+                return null;
+
+            var origin = all[random.Next(all.Count)];
+            var startId = PickRoad(origin, preferSiding: true, random);
+            if (string.IsNullOrEmpty(startId))
+                return null;
+
+            // Somewhere genuinely else to head for, so the working has a
+            // direction before the calls between are chosen.
+            var others = all.Where(station => station != origin).ToList();
+            if (others.Count == 0)
+                return null;
+            var final = others[random.Next(others.Count)];
+
+            var itinerary = new Itinerary
+            {
+                originTrackId = startId,
+                originYardId = origin.yardId,
+            };
+            itinerary.yardIds.Add(origin.yardId);
+
+            var calls = random.Next(MinCalls, MaxCalls + 1);
+            var intermediates = calls - 1;
+            if (intermediates > 0)
+            {
+                var wanted = Vector3.Distance(origin.position, final.position);
+                var between = others
+                    .Where(station => station != final)
+                    .Where(station => Vector3.Distance(origin.position, station.position) < wanted)
+                    .OrderBy(station => Vector3.Distance(origin.position, station.position))
+                    .ToList();
+                // Spread the picks across what lies between rather than taking
+                // the nearest few, which would stop three times in one valley.
+                while (intermediates > 0 && between.Count > 0)
+                {
+                    var index = random.Next(between.Count);
+                    var station = between[index];
+                    between.RemoveAt(index);
+                    var road = PickRoad(station, preferSiding: false, random);
+                    if (string.IsNullOrEmpty(road))
+                        continue;
+                    itinerary.stops.Add(road);
+                    itinerary.yardIds.Add(station.yardId);
+                    intermediates--;
+                }
+                // Chosen at random from what lay between, so put them back in
+                // the order they are actually passed.
+                Reorder(itinerary, origin.position);
+            }
+
+            // A working finishes clear of the platforms where it can, so the
+            // last thing it does is not to stand in a job's way until it is
+            // deleted.
+            var endId = PickRoad(final, preferSiding: true, random);
+            if (string.IsNullOrEmpty(endId))
+                return null;
+            itinerary.stops.Add(endId);
+            itinerary.yardIds.Add(final.yardId);
+
+            if (itinerary.stops.Count == 0)
+                return null;
+            return itinerary;
+        }
+
+        /// Put the intermediate calls in the order they are reached.
+        ///
+        /// Only the calls are sorted; the final stop is added afterwards and the
+        /// origin is not a stop at all.
+        private static void Reorder(Itinerary itinerary, Vector3 from)
+        {
+            if (itinerary.stops.Count < 2)
+                return;
+            var paired = itinerary.stops
+                .Select((stop, index) => new { stop, yard = itinerary.yardIds[index + 1] })
+                .OrderBy(entry => DistanceToYard(entry.yard, from))
+                .ToList();
+            itinerary.stops = paired.Select(entry => entry.stop).ToList();
+            var yards = new List<string> { itinerary.yardIds[0] };
+            yards.AddRange(paired.Select(entry => entry.yard));
+            itinerary.yardIds = yards;
+        }
+
+        private static float DistanceToYard(string yardId, Vector3 from)
+        {
+            var station = Stations.FirstOrDefault(item => item.yardId == yardId);
+            return station == null ? float.MaxValue : Vector3.Distance(from, station.position);
+        }
+
+        /// A road at this station that is currently clear, preferring the
+        /// sidings when asked - a working starting or finishing should not take
+        /// a platform it is going to sit on.
+        private static string PickRoad(
+            PassengerStation station, bool preferSiding, System.Random random)
+        {
+            if (preferSiding)
+            {
+                var siding = PickClear(station.sidings, random);
+                if (!string.IsNullOrEmpty(siding))
+                    return siding;
+            }
+            return PickClear(station.platforms, random);
+        }
+
+        private static string PickClear(List<string> stopIds, System.Random random)
+        {
+            if (stopIds.Count == 0)
+                return "";
+            var clear = stopIds.Where(IsClear).ToList();
+            if (clear.Count == 0)
+                return "";
+            return clear[random.Next(clear.Count)];
+        }
+
+        /// Nothing standing on any of the rails this stop names. A regional
+        /// platform is a section of main line, so it is judged by the tracks the
+        /// router would accept as arrival rather than by a logic track of its
+        /// own.
+        public static bool IsClear(string stopId)
+        {
+            var goals = RouteDestination.Goals(stopId);
+            if (goals.Count == 0)
+                return false;
+            foreach (var track in goals)
+            {
+                var logic = track == null ? null : track.LogicTrack();
+                if (logic != null && !logic.IsFree())
+                    return false;
+            }
+            return true;
+        }
+    }
+}
