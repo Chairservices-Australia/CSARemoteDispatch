@@ -179,7 +179,12 @@ namespace DvMod.RemoteDispatch
         /// Laid for an ambient working rather than by a dispatcher. These run
         /// themselves and are not there to be amended, so a page keeps them out
         /// of the roads a dispatcher is actually working.
-        public bool isAi;
+        ///
+        /// Asked of the train rather than kept as a flag on the road. A road is
+        /// re-laid from scratch whenever its train is rerouted, and the new one
+        /// carried no flag - so an ambient working reappeared among the
+        /// dispatcher's own roads the first time anything got in its way.
+        public bool IsAi => AiTrains.IsAiTrainset(trainsetId);
     }
 
     /// Route planning and safe junction setting.
@@ -2403,7 +2408,7 @@ namespace DvMod.RemoteDispatch
 
         public static JObject ToJson(TrainRoute route) => new JObject(
             new JProperty("id", route.id),
-            new JProperty("ai", route.isAi),
+            new JProperty("ai", route.IsAi),
             new JProperty("trainsetId", route.trainsetId),
             new JProperty("destinationTrack", route.destinationTrackId),
             new JProperty("stops", new JArray(route.stops)),

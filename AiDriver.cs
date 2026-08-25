@@ -274,6 +274,14 @@ namespace DvMod.RemoteDispatch
                     firebox.AddCoal();
             }
 
+            // The auxiliaries, held on rather than set once. Without the air
+            // pump the brake pipe never charges, so the train has no brakes at
+            // all and the driver's careful braking curve does nothing; without
+            // the dynamo there are no electrics to run it. Both are ordinary
+            // controls the overrider does know about.
+            controls!.AirPump?.Set(1f);
+            controls.Dynamo?.Set(1f);
+
             // Cylinder cocks open when standing or barely moving, shut once
             // away. Steam condenses to water in a cold cylinder, and water does
             // not compress: shut cocks on a loco starting off is how a cylinder
@@ -454,10 +462,17 @@ namespace DvMod.RemoteDispatch
                 {
                 case Boiler found:
                     boiler = found;
-                    injectorPort = PortBehind(flow, found.injectorControl);
+                    injectorPort = PortBehind(flow, found.injectorControl)
+                        ?? PortNamed(flow, "INJECTOR");
                     break;
                 case ReciprocatingSteamEngine engine:
-                    cylinderCockPort = PortBehind(flow, engine.cylinderCockControl);
+                    cylinderCockPort = PortBehind(flow, engine.cylinderCockControl)
+                        // Worth a second way of asking. Admitting steam to a
+                        // cold cylinder full of condensed water is what blows a
+                        // cylinder end out, and water does not compress, so a
+                        // loco whose cocks cannot be worked wrecks itself the
+                        // first time it starts away.
+                        ?? PortNamed(flow, "CYLINDER_COCK");
                     break;
                 case ManualOilingPoints oiling:
                     oilingPoints = oiling;
@@ -475,17 +490,31 @@ namespace DvMod.RemoteDispatch
             }
         }
 
-        /// The writable port a component's reference points at.
+        /// The port a component's reference is wired to.
         ///
-        /// A PortReference is the reading end - writing through one is refused
-        /// unless that component owns the value - so the port itself is looked
-        /// up by the ID the reference carries.
+        /// Read off the reference rather than looked up. The ID a PortReference
+        /// carries is its own local name - "cylinderCockControl" - not the
+        /// "component.port" the flow is keyed by, so asking the flow for it
+        /// found nothing and the cocks and injector silently resolved to
+        /// null. The connection itself is what is wanted.
         private static LocoSim.Implementations.Port? PortBehind(
-            SimulationFlow flow, PortReference? reference)
+            SimulationFlow flow, PortReference? reference) =>
+            reference != null && reference.IsConnected ? reference.port : null;
+
+        /// Any writable port in the flow whose ID mentions this, as a fallback
+        /// for a loco wired differently from the game's own.
+        private static LocoSim.Implementations.Port? PortNamed(SimulationFlow flow, string part)
         {
-            if (reference == null || string.IsNullOrEmpty(reference.id))
+            var all = flow.AllPorts;
+            if (all == null)
                 return null;
-            return flow.TryGetPort(reference.id, out var port) ? port : null;
+            foreach (var port in all)
+            {
+                if (port?.id != null && port.type == PortType.EXTERNAL_IN
+                    && port.id.IndexOf(part, System.StringComparison.OrdinalIgnoreCase) >= 0)
+                    return port;
+            }
+            return null;
         }
 
         /// Let go of the loco, so a working whose cars were taken apart is

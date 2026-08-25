@@ -37,6 +37,14 @@ namespace DvMod.RemoteDispatch
         /// map for ever holding crossings.
         public readonly float spawnedAt;
 
+        /// How this consist was laid out and where, so a working that turns out
+        /// to have been built the wrong way round can be built again correctly.
+        public string originTrackId = "";
+        public bool spawnFlipped;
+        public bool orientationChecked;
+
+        public void MarkOrientationChecked() => orientationChecked = true;
+
         public AiTrain(string id, List<TrainCar> cars, List<string> stops)
         {
             this.id = id;
@@ -135,6 +143,21 @@ namespace DvMod.RemoteDispatch
 
         public static bool IsAiCar(TrainCar car) =>
             car != null && aiCarGuids.Contains(car.CarGUID);
+
+        /// Whether a consist is one of ours. Asked by the router so a road knows
+        /// it belongs to an ambient working however many times it is re-laid.
+        public static bool IsAiTrainset(int trainsetId)
+        {
+            if (trainsetId < 0 || active.Count == 0)
+                return false;
+            foreach (var train in active.Values)
+            {
+                var trainset = train.Trainset;
+                if (trainset != null && trainset.id == trainsetId)
+                    return true;
+            }
+            return false;
+        }
 
         // ----------------------------------------------------------------
         // What a working is made of
@@ -341,10 +364,16 @@ namespace DvMod.RemoteDispatch
         /// Put a working on the map. Returns null when there was nowhere to put
         /// it, which is not an error: the yards are busy and it will be tried
         /// again later.
-        public static AiTrain? Spawn(System.Random random) => Spawn(random, null);
+        public static AiTrain? Spawn(System.Random random) => Spawn(random, null, null);
 
-        /// As Spawn, but starting from a named station road when one is given.
-        public static AiTrain? Spawn(System.Random random, string? originStopId)
+        public static AiTrain? Spawn(System.Random random, string? originStopId) =>
+            Spawn(random, originStopId, null);
+
+        /// As Spawn, but starting from a named station road when one is given,
+        /// and laid out a given way up when the caller already knows which way
+        /// round the last attempt came out.
+        public static AiTrain? Spawn(
+            System.Random random, string? originStopId, bool? forceFlip)
         {
             if (!Enabled)
                 return null;
@@ -379,7 +408,7 @@ namespace DvMod.RemoteDispatch
                 MinCoaches, MaxCoaches);
             var consist = BuildConsist(plan.Value, coaches);
 
-            var flip = LocoLeadingFlip(track, itinerary.stops[0]);
+            var flip = forceFlip ?? LocoLeadingFlip(track, itinerary.stops[0]);
             if (flip == null)
                 return null;   // no road out of here to the first call
 
@@ -401,7 +430,11 @@ namespace DvMod.RemoteDispatch
                 return null;
 
             var id = "ai" + nextId++;
-            var train = new AiTrain(id, cars, itinerary.stops);
+            var train = new AiTrain(id, cars, itinerary.stops)
+            {
+                originTrackId = itinerary.originTrackId,
+                spawnFlipped = flip.Value,
+            };
             active[id] = train;
             foreach (var car in cars.Where(car => car != null))
                 aiCarGuids.Add(car.CarGUID);
@@ -479,6 +512,30 @@ namespace DvMod.RemoteDispatch
                 // train spawned on a grade does not set off on its own.
                 overrider.Brake?.Set(1f);
             }
+        }
+
+        /// Whether the loco is at the end of the consist the road runs towards.
+        ///
+        /// Measured from the cars themselves rather than from what was intended:
+        /// the loco's position along the train, compared against the direction
+        /// the booked road actually goes. A loco at the wrong end propels its
+        /// coaches instead of pulling them.
+        private static bool LocoLeads(AiTrain train, TrainRoute route)
+        {
+            var along = Routing.RoadHeading(route);
+            if (along == null)
+                return true;   // nothing to judge against; leave it alone
+
+            var loco = train.cars.FirstOrDefault(car => car != null && car.IsLoco);
+            var rear = train.cars.LastOrDefault(car => car != null && !car.IsLoco);
+            if (loco == null || rear == null)
+                return true;
+
+            var alongTrain = loco.transform.position - rear.transform.position;
+            alongTrain.y = 0f;
+            if (alongTrain.sqrMagnitude < 1f)
+                return true;
+            return Vector3.Dot(alongTrain.normalized, along.Value) > 0f;
         }
 
         /// Which way up to lay the consist so the loco leads, or null when no
@@ -578,14 +635,26 @@ namespace DvMod.RemoteDispatch
                     continue;
                 }
 
+                // The road this train holds, found by the train rather than by
+                // the ID it was given. Rerouting around an obstruction books a
+                // fresh road under a new ID, so a working that had merely been
+                // sent round the houses looked to have finished and was taken
+                // off the map mid-journey.
+                var road = Routing.AllRoutes().FirstOrDefault(candidate =>
+                    candidate.trainsetId == trainsetId(train)
+                    && candidate.status != RouteStatus.Cleared
+                    && candidate.status != RouteStatus.Failed);
+                if (road != null)
+                {
+                    train.routeId = road.id;
+                    continue;
+                }
+
                 // Routing drops a road from the table once its last call has
                 // been made. That is the working's whole life: it has arrived
                 // where it was going, so it goes.
-                if (Routing.GetRoute(train.routeId) == null)
-                {
-                    Main.DebugLog(() => $"AI train {train.id} finished its cycle; removing");
-                    Despawn(train);
-                }
+                Main.DebugLog(() => $"AI train {train.id} finished its cycle; removing");
+                Despawn(train);
             }
 
             if (Count >= Mathf.Max(1, Main.settings.aiTrainsMax))
@@ -598,6 +667,12 @@ namespace DvMod.RemoteDispatch
             // the map empty for far longer than intended.
             nextSpawnTime = Time.time
                 + (Spawn(random) == null ? RetrySpawnSeconds : SpawnIntervalSeconds);
+        }
+
+        private static int trainsetId(AiTrain train)
+        {
+            var trainset = train.Trainset;
+            return trainset == null ? -1 : trainset.id;
         }
 
         /// Lay the road a working runs. Failure is not fatal: the trainset may
@@ -621,11 +696,30 @@ namespace DvMod.RemoteDispatch
                     $"AI train {train.id} could not be given a road: {route.message}");
                 return;
             }
-            route.isAi = true;
             route.requestedBy = train.id;
             Routing.PublishRoutes();
             train.routeId = route.id;
             Main.DebugLog(() => $"AI train {train.id} took road {route.id}");
+
+            // Which way up the consist should have been laid is a guess until
+            // there is a road to check it against: the router weighs occupancy
+            // and route costs and can pick the end this did not. A consist that
+            // exists cannot be turned round, so one that came out backwards is
+            // built again the other way. Only ever once - if the second attempt
+            // is also wrong the working runs as it is rather than looping.
+            if (!train.orientationChecked)
+            {
+                train.orientationChecked = true;
+                if (!LocoLeads(train, route))
+                {
+                    Main.DebugLog(() =>
+                        $"AI train {train.id} came out backwards; building it the other way");
+                    var origin = train.originTrackId;
+                    var flip = train.spawnFlipped;
+                    Despawn(train);
+                    Spawn(random, origin, !flip)?.MarkOrientationChecked();
+                }
+            }
         }
 
         // ----------------------------------------------------------------
