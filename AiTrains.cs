@@ -507,6 +507,11 @@ namespace DvMod.RemoteDispatch
                 if (brakes != null && brakes.hasHandbrake)
                     brakes.SetHandbrakePosition(0f);
 
+                // Best effort only. A car spawned a moment ago may not have run
+                // SimController.Initialize yet, and a control set before its
+                // port exists is simply lost - which is why the driver sets
+                // these again once it has the loco, and why no road is laid
+                // until the reverser can be read back.
                 var overrider = car.GetComponent<SimController>()?.controlsOverrider;
                 if (overrider == null)
                     continue;
@@ -517,6 +522,26 @@ namespace DvMod.RemoteDispatch
                 // train spawned on a grade does not set off on its own.
                 overrider.Brake?.Set(1f);
             }
+        }
+
+        /// Whether the loco's reverser has actually taken a direction.
+        ///
+        /// The router asks which way a train means to go before it chooses
+        /// which end to leave by, and reads that from the reverser. With the
+        /// reverser still centred it has nothing to read, so it picks whichever
+        /// road is cheaper - and a working built facing the other way then
+        /// spends its whole journey propelling. Waiting for this is what makes
+        /// laying the consist to face the road worth doing at all.
+        public static bool ReverserSet(AiTrain train)
+        {
+            foreach (var car in train.cars)
+            {
+                var reverser = car == null ? null
+                    : car.GetComponent<SimController>()?.controlsOverrider?.Reverser;
+                if (reverser != null && Mathf.Abs(reverser.Value - 0.5f) > 0.1f)
+                    return true;
+            }
+            return false;
         }
 
         /// Whether the loco is at the end of the consist the road runs towards.
@@ -760,6 +785,17 @@ namespace DvMod.RemoteDispatch
                 Main.DebugLog(() => $"AI train {train.id} has no consist to route yet "
                     + $"(trainset {(trainset == null ? "null" : "ok")}, "
                     + $"{train.stops.Count} stop(s))");
+                return false;
+            }
+
+            // Nothing is laid until the loco has stated a direction, because the
+            // router reads that before it picks which end to leave by. Asking
+            // too early got a road chosen on cost alone, against the way the
+            // consist had deliberately been built to face.
+            if (!ReverserSet(train))
+            {
+                Main.DebugLog(() =>
+                    $"AI train {train.id} is not in gear yet; waiting before laying a road");
                 return false;
             }
 

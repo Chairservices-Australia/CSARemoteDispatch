@@ -46,7 +46,12 @@ namespace DvMod.RemoteDispatch
         /// apart: TrainStress derails on coupler force, and force comes from
         /// changing speed quickly rather than from speed itself.
         private float throttle;
-        private float brake;
+
+        /// Starts full on, matching how a working is left standing when it is
+        /// built. Starting this at zero would have the first tick write the
+        /// brake nearly off, since these are moved gradually from wherever they
+        /// were last put - which on a grade is a train that rolls away.
+        private float brake = 1f;
 
         /// Held still at a call for a while, the way a train stands at a
         /// platform. Also what stops it setting off again the instant the
@@ -530,7 +535,8 @@ namespace DvMod.RemoteDispatch
                 + $", cocks {(cylinderCockPort == null ? "none" : "ok")}"
                 + $", injector {(injectorPort == null ? "none" : "ok")}"
                 + $", oiling {(oilingPoints == null ? "none" : "ok")}"
-                + $", lubricator {(lubricatorRefillPort == null ? "none" : "ok")}");
+                + $", lubricator {(lubricatorRefillPort == null ? "none" : "ok")}"
+                + $", reverser {controls!.Reverser?.Value.ToString("0.00") ?? "none"}");
             return true;
         }
 
@@ -545,6 +551,18 @@ namespace DvMod.RemoteDispatch
         /// and full coal, water and oil aboard.
         private void LightUp()
         {
+            // Set here rather than where the cars were made. A control set
+            // before its car has run SimController.Initialize goes nowhere, and
+            // the reverser in particular has to stick: the router reads it to
+            // decide which end of the road to leave by, and reading a centred
+            // one it chooses on cost instead and sends the train out backwards.
+            controls!.Reverser?.Set(1f);
+            controls.IndependentBrake?.Set(0f);
+            controls.Handbrake?.Set(0f);
+            controls.Brake?.Set(1f);
+            controls.AirPump?.Set(1f);
+            controls.Dynamo?.Set(1f);
+
             var resources = sim!.resourceContainerController;
             resources?.RefillAllResourceContainers();
 
