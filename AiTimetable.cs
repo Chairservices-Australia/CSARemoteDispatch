@@ -27,6 +27,12 @@ namespace DvMod.RemoteDispatch
         private const int MinCalls = 3;
         private const int MaxCalls = 5;
 
+        /// How far along the run a call has to be from the one before it to be
+        /// worth making. Two platforms almost side by side are one stop as far
+        /// as a working is concerned, and calling at both means stopping twice
+        /// in the same place.
+        private const float MinLegMeters = 800f;
+
         /// Somewhere a passenger working can call.
         public sealed class PassengerStation
         {
@@ -228,34 +234,45 @@ namespace DvMod.RemoteDispatch
             var intermediates = random.Next(MinCalls, MaxCalls + 1) - 1;
             if (intermediates > 0)
             {
-                // Everything that is not the start or the end, in a random
-                // order, but with what lies between the two offered first so a
-                // working still reads as going somewhere. This used to discard
-                // anything further out than the destination outright, which on a
-                // map with this few passenger stations left almost nothing to
-                // choose from - so the same handful of places came up every
-                // time.
-                var reach = Vector3.Distance(origin.position, final.position);
-                var pool = Shuffled(others.Where(station => station != final), random)
-                    .OrderBy(station =>
-                        Vector3.Distance(origin.position, station.position) < reach ? 0 : 1)
-                    .ToList();
-
-                foreach (var station in pool)
+                // Calls are taken along the line from the start to the finish
+                // and kept in that order, rather than picked from anywhere and
+                // sorted afterwards.
+                //
+                // This is what stops a working propelling. A train that calls
+                // somewhere it has already gone past has to come back for it,
+                // and coming back means running with the loco behind the
+                // coaches - there is nowhere on this railway for it to run
+                // round them. Only calls that keep it moving the same way are
+                // offered, so every leg is a continuation of the last.
+                var axis = final.position - origin.position;
+                axis.y = 0f;
+                var reach = axis.magnitude;
+                if (reach > 1f)
                 {
-                    if (intermediates == 0)
-                        break;
-                    var road = PickRoad(station, preferSiding: false, random);
-                    if (string.IsNullOrEmpty(road))
-                        continue;
-                    itinerary.stops.Add(road);
-                    itinerary.yardIds.Add(station.yardId);
-                    intermediates--;
-                }
+                    axis /= reach;
+                    var onTheWay = Shuffled(others.Where(station => station != final), random)
+                        .Select(station => new
+                        {
+                            station,
+                            along = Vector3.Dot(station.position - origin.position, axis),
+                        })
+                        .Where(entry => entry.along > MinLegMeters
+                            && entry.along < reach - MinLegMeters)
+                        .OrderBy(entry => entry.along)
+                        .ToList();
 
-                // Chosen at random, so put them back in the order they are
-                // actually passed.
-                Reorder(itinerary, origin.position);
+                    foreach (var entry in onTheWay)
+                    {
+                        if (intermediates == 0)
+                            break;
+                        var road = PickRoad(entry.station, preferSiding: false, random);
+                        if (string.IsNullOrEmpty(road))
+                            continue;
+                        itinerary.stops.Add(road);
+                        itinerary.yardIds.Add(entry.station.yardId);
+                        intermediates--;
+                    }
+                }
             }
 
             // A working finishes clear of the platforms where it can, so the
@@ -331,20 +348,49 @@ namespace DvMod.RemoteDispatch
             };
             itinerary.yardIds.Add(origin.yardId);
 
+            // A destination to head for, then calls along the way to it, in the
+            // order they are passed. Taking them in a random order meant a
+            // working doubling back for one it had gone past, which it can only
+            // do by propelling its coaches.
             var wanted = random.Next(MinCalls, MaxCalls + 1);
-            foreach (var station in Shuffled(others, random))
+            var terminus = Shuffled(others.Where(CanStartHere), random).FirstOrDefault();
+            if (terminus == null)
+                return null;
+
+            var axis = terminus.position - origin.position;
+            axis.y = 0f;
+            var reach = axis.magnitude;
+            if (reach > 1f)
             {
-                if (itinerary.stops.Count >= wanted)
-                    break;
-                var preferSiding = itinerary.stops.Count == wanted - 1;
-                if (preferSiding && !CanStartHere(station))
-                    continue;   // it stands here until it is taken away
-                var road = PickRoad(station, preferSiding, random);
-                if (string.IsNullOrEmpty(road))
-                    continue;
-                itinerary.stops.Add(road);
-                itinerary.yardIds.Add(station.yardId);
+                axis /= reach;
+                var onTheWay = Shuffled(others.Where(station => station != terminus), random)
+                    .Select(station => new
+                    {
+                        station,
+                        along = Vector3.Dot(station.position - origin.position, axis),
+                    })
+                    .Where(entry => entry.along > MinLegMeters
+                        && entry.along < reach - MinLegMeters)
+                    .OrderBy(entry => entry.along)
+                    .ToList();
+
+                foreach (var entry in onTheWay)
+                {
+                    if (itinerary.stops.Count >= wanted - 1)
+                        break;
+                    var road = PickRoad(entry.station, preferSiding: false, random);
+                    if (string.IsNullOrEmpty(road))
+                        continue;
+                    itinerary.stops.Add(road);
+                    itinerary.yardIds.Add(entry.station.yardId);
+                }
             }
+
+            var terminusRoad = PickRoad(terminus, preferSiding: true, random);
+            if (string.IsNullOrEmpty(terminusRoad))
+                return null;
+            itinerary.stops.Add(terminusRoad);
+            itinerary.yardIds.Add(terminus.yardId);
 
             if (itinerary.stops.Count < MinCalls)
             {
@@ -352,7 +398,8 @@ namespace DvMod.RemoteDispatch
                     + $" from {originStopId}; wanted {MinCalls}");
                 return null;
             }
-            Reorder(itinerary, origin.position);
+            // Not reordered: the calls were taken in the order they are passed
+            // and the terminus was added last, which is the order wanted.
             return itinerary;
         }
 
@@ -372,30 +419,6 @@ namespace DvMod.RemoteDispatch
                 list[j] = swap;
             }
             return list;
-        }
-
-        /// Put the intermediate calls in the order they are reached.
-        ///
-        /// Only the calls are sorted; the final stop is added afterwards and the
-        /// origin is not a stop at all.
-        private static void Reorder(Itinerary itinerary, Vector3 from)
-        {
-            if (itinerary.stops.Count < 2)
-                return;
-            var paired = itinerary.stops
-                .Select((stop, index) => new { stop, yard = itinerary.yardIds[index + 1] })
-                .OrderBy(entry => DistanceToYard(entry.yard, from))
-                .ToList();
-            itinerary.stops = paired.Select(entry => entry.stop).ToList();
-            var yards = new List<string> { itinerary.yardIds[0] };
-            yards.AddRange(paired.Select(entry => entry.yard));
-            itinerary.yardIds = yards;
-        }
-
-        private static float DistanceToYard(string yardId, Vector3 from)
-        {
-            var station = Stations.FirstOrDefault(item => item.yardId == yardId);
-            return station == null ? float.MaxValue : Vector3.Distance(from, station.position);
         }
 
         /// A road at this station that is currently clear, preferring the

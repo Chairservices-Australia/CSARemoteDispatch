@@ -403,8 +403,20 @@ namespace DvMod.RemoteDispatch
             var facing = loco.transform.forward;
             facing.y = 0f;
             var wanted = Vector3.Dot(facing.normalized, along.Value) >= 0f ? 1f : 0f;
-            if (!Mathf.Approximately(reverser.Value, wanted))
-                reverser.Set(wanted);
+            if (Mathf.Approximately(reverser.Value, wanted))
+                return;
+
+            // Going into back gear means the road now runs against the way the
+            // loco faces, so from here it propels its coaches. Worth saying
+            // exactly when, because it is not the same fault when it happens on
+            // the road a working was built for as when it happens on one it was
+            // given later.
+            if (wanted < 0.5f)
+            {
+                Main.DebugLog(() => $"AI driver on {loco.ID}: into back gear on road "
+                    + $"{route.id}, call {route.stopIndex + 1} of {route.stops.Count}");
+            }
+            reverser.Set(wanted);
         }
 
         // ----------------------------------------------------------------
