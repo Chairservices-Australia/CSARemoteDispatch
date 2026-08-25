@@ -563,29 +563,19 @@ namespace DvMod.RemoteDispatch
             if (goals.Count == 0)
                 return null;
 
-            var viaIn = TrackGraph.FindPath(new TrackGraph.Step(origin, true), goals);
-            var viaOut = TrackGraph.FindPath(new TrackGraph.Step(origin, false), goals);
-            if (viaIn == null && viaOut == null)
+            // The planner's own answer, made with the planner's own costs, so
+            // the consist is laid out facing the way the road it is about to be
+            // given actually goes. Working it out here with simpler rules is
+            // what kept putting the loco at the wrong end.
+            var leavesByOut = Routing.PreviewDeparture(origin, firstStopId);
+            if (leavesByOut == null)
                 return null;
-            if (viaIn == null)
-                return true;    // leaves by the in end: loco at the in end
-            if (viaOut == null)
-                return false;   // leaves by the out end: loco at the out end
 
-            // Both ends reach it, which a loop or a double-ended yard allows.
-            // Take the shorter road, measured the way the router measures it.
-            // Counting components instead put a road of a few long ones ahead
-            // of one made of many short ones, which is how the loco kept coming
-            // out at the wrong end of a train leaving a large station.
-            return PathLength(viaIn) <= PathLength(viaOut) ? false : true;
-        }
-
-        private static float PathLength(List<TrackGraph.Step> path)
-        {
-            var total = 0f;
-            foreach (var step in path)
-                total += TrackGraph.TrackLength(step.track);
-            return total;
+            // The spawner lays the consist from the track's in end upwards and
+            // reverses the list first unless told to flip, so flipping puts the
+            // loco - the first livery - at the in end. Flipping also turns every
+            // car round, so either way the loco ends up facing the way it goes.
+            return !leavesByOut.Value;
         }
 
         private static string TrackName(RailTrack track)

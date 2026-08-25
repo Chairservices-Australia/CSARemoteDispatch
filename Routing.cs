@@ -2143,6 +2143,60 @@ namespace DvMod.RemoteDispatch
         /// tighter reads a curve as a reversal.
         public const float OpposedDot = 0.25f;
 
+        /// Which end of a track a train standing on it would leave by to reach a
+        /// destination, before any train is there to ask.
+        ///
+        /// True means it leaves by the track's "out" end. Null when neither end
+        /// reaches the destination at all.
+        ///
+        /// This is the planner's own choice, made with the planner's own costs -
+        /// the left-hand running preference and the roads other trains are
+        /// standing on - rather than a simpler guess. A guess is what this was
+        /// before, and it disagreed with the planner often enough at a large
+        /// station that workings kept being built facing the wrong way: counting
+        /// track components put a road made of a few long ones ahead of one made
+        /// of many short ones, which is exactly the shape of a station throat.
+        ///
+        /// Asking here means a consist can be laid out facing the way it is
+        /// going to go, which is worth doing because a spawned consist cannot be
+        /// turned round afterwards.
+        public static bool? PreviewDeparture(RailTrack origin, string destinationTrackId)
+        {
+            if (origin == null)
+                return null;
+            var goals = RouteDestination.Goals(destinationTrackId);
+            if (goals.Count == 0)
+                return null;
+
+            var occupiedByOthers = new HashSet<RailTrack>();
+            var poweredByOthers = new HashSet<RailTrack>();
+            Occupancy.OccupiedTracksByOthers(-1, occupiedByOthers, poweredByOthers, requireFresh: true);
+            bool IsBlocked(TrackGraph.Step step) =>
+                occupiedByOthers.Contains(step.track)
+                && (!goals.Contains(step.track) || poweredByOthers.Contains(step.track));
+
+            float? CostOf(bool enteredViaIn)
+            {
+                var found = TrackGraph.FindPath(
+                    new TrackGraph.Step(origin, enteredViaIn), goals,
+                    extraCost: LeftHandRunningPenalty, isBlocked: IsBlocked);
+                if (found == null)
+                    return null;
+                return PathLength(found) + CountRightHandChoices(found) * RightHandCostMeters;
+            }
+
+            // Entering by the in end is leaving by the out end; see TrackGraph.
+            var leavingByOut = CostOf(true);
+            var leavingByIn = CostOf(false);
+            if (leavingByOut == null && leavingByIn == null)
+                return null;
+            if (leavingByIn == null)
+                return true;
+            if (leavingByOut == null)
+                return false;
+            return leavingByOut.Value <= leavingByIn.Value;
+        }
+
         /// Which way the booked road runs where the front of the train is, flat
         /// and normalised, or null when there is not enough road to tell.
         ///

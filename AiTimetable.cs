@@ -190,20 +190,33 @@ namespace DvMod.RemoteDispatch
             // else is using it, which is both wrong to look at and the reason
             // the router then refuses to plan past the cars sharing the track.
             // They stay perfectly good as calls along the way.
-            var startCandidates = all.Where(CanStartHere).ToList();
-            if (startCandidates.Count == 0)
-                return null;
-            var origin = startCandidates[random.Next(startCandidates.Count)];
-            var startId = PickRoad(origin, preferSiding: true, random);
-            if (string.IsNullOrEmpty(startId))
+            // Shuffled and taken in turn, rather than drawn by index from a list
+            // that is always in the same order. A station whose roads happen to
+            // be occupied no longer costs the whole attempt either: the next one
+            // is tried instead, so a busy yard does not keep the map empty.
+            var origin = (PassengerStation?)null;
+            var startId = "";
+            foreach (var station in Shuffled(all.Where(CanStartHere), random))
+            {
+                var road = PickRoad(station, preferSiding: true, random);
+                if (string.IsNullOrEmpty(road))
+                    continue;
+                origin = station;
+                startId = road;
+                break;
+            }
+            if (origin == null)
                 return null;
 
             // Somewhere genuinely else to head for, so the working has a
-            // direction before the calls between are chosen.
+            // direction before the calls between are chosen. Chosen from the
+            // places a train may be left standing, because that is where it
+            // finishes; picking anywhere and correcting it afterwards narrowed
+            // the choice to whatever the correction happened to land on.
             var others = all.Where(station => station != origin).ToList();
-            if (others.Count == 0)
+            var final = Shuffled(others.Where(CanStartHere), random).FirstOrDefault();
+            if (final == null)
                 return null;
-            var final = others[random.Next(others.Count)];
 
             var itinerary = new Itinerary
             {
@@ -212,23 +225,26 @@ namespace DvMod.RemoteDispatch
             };
             itinerary.yardIds.Add(origin.yardId);
 
-            var calls = random.Next(MinCalls, MaxCalls + 1);
-            var intermediates = calls - 1;
+            var intermediates = random.Next(MinCalls, MaxCalls + 1) - 1;
             if (intermediates > 0)
             {
-                var wanted = Vector3.Distance(origin.position, final.position);
-                var between = others
-                    .Where(station => station != final)
-                    .Where(station => Vector3.Distance(origin.position, station.position) < wanted)
-                    .OrderBy(station => Vector3.Distance(origin.position, station.position))
+                // Everything that is not the start or the end, in a random
+                // order, but with what lies between the two offered first so a
+                // working still reads as going somewhere. This used to discard
+                // anything further out than the destination outright, which on a
+                // map with this few passenger stations left almost nothing to
+                // choose from - so the same handful of places came up every
+                // time.
+                var reach = Vector3.Distance(origin.position, final.position);
+                var pool = Shuffled(others.Where(station => station != final), random)
+                    .OrderBy(station =>
+                        Vector3.Distance(origin.position, station.position) < reach ? 0 : 1)
                     .ToList();
-                // Spread the picks across what lies between rather than taking
-                // the nearest few, which would stop three times in one valley.
-                while (intermediates > 0 && between.Count > 0)
+
+                foreach (var station in pool)
                 {
-                    var index = random.Next(between.Count);
-                    var station = between[index];
-                    between.RemoveAt(index);
+                    if (intermediates == 0)
+                        break;
                     var road = PickRoad(station, preferSiding: false, random);
                     if (string.IsNullOrEmpty(road))
                         continue;
@@ -237,47 +253,14 @@ namespace DvMod.RemoteDispatch
                     intermediates--;
                 }
 
-                // Nothing suitable lay between - a working starting at the end
-                // of a branch has nowhere on the way to its destination - so
-                // the shortfall is made up from anywhere else. A call that is
-                // slightly out of the way still beats running light between two
-                // stations and stopping.
-                if (intermediates > 0)
-                {
-                    var elsewhere = others
-                        .Where(station => station != final)
-                        .Where(station => !itinerary.yardIds.Contains(station.yardId))
-                        .ToList();
-                    while (intermediates > 0 && elsewhere.Count > 0)
-                    {
-                        var index = random.Next(elsewhere.Count);
-                        var station = elsewhere[index];
-                        elsewhere.RemoveAt(index);
-                        var road = PickRoad(station, preferSiding: false, random);
-                        if (string.IsNullOrEmpty(road))
-                            continue;
-                        itinerary.stops.Add(road);
-                        itinerary.yardIds.Add(station.yardId);
-                        intermediates--;
-                    }
-                }
-
-                // Chosen at random from what lay between, so put them back in
-                // the order they are actually passed.
+                // Chosen at random, so put them back in the order they are
+                // actually passed.
                 Reorder(itinerary, origin.position);
             }
 
             // A working finishes clear of the platforms where it can, so the
             // last thing it does is not to stand in a job's way until it is
-            // deleted. It finishes at a real station road for the same reason
-            // it starts at one: it stands there until it is taken away.
-            if (!CanStartHere(final))
-            {
-                var settled = others.Where(CanStartHere).ToList();
-                if (settled.Count == 0)
-                    return null;
-                final = settled[random.Next(settled.Count)];
-            }
+            // deleted.
             var endId = PickRoad(final, preferSiding: true, random);
             if (string.IsNullOrEmpty(endId))
                 return null;
@@ -349,12 +332,10 @@ namespace DvMod.RemoteDispatch
             itinerary.yardIds.Add(origin.yardId);
 
             var wanted = random.Next(MinCalls, MaxCalls + 1);
-            var pool = others.ToList();
-            while (itinerary.stops.Count < wanted && pool.Count > 0)
+            foreach (var station in Shuffled(others, random))
             {
-                var index = random.Next(pool.Count);
-                var station = pool[index];
-                pool.RemoveAt(index);
+                if (itinerary.stops.Count >= wanted)
+                    break;
                 var preferSiding = itinerary.stops.Count == wanted - 1;
                 if (preferSiding && !CanStartHere(station))
                     continue;   // it stands here until it is taken away
@@ -373,6 +354,24 @@ namespace DvMod.RemoteDispatch
             }
             Reorder(itinerary, origin.position);
             return itinerary;
+        }
+
+        /// The same items in a random order, so a choice is never biased by the
+        /// order the railway happened to be walked in. Drawing repeatedly by
+        /// index from an ordered list is not the same thing: it favours whatever
+        /// survives the filters, which on this map is a small handful of places.
+        private static List<PassengerStation> Shuffled(
+            IEnumerable<PassengerStation> items, System.Random random)
+        {
+            var list = items.ToList();
+            for (var i = list.Count - 1; i > 0; i--)
+            {
+                var j = random.Next(i + 1);
+                var swap = list[i];
+                list[i] = list[j];
+                list[j] = swap;
+            }
+            return list;
         }
 
         /// Put the intermediate calls in the order they are reached.
