@@ -264,10 +264,12 @@ namespace DvMod.RemoteDispatch
 
         /// A track long enough and empty enough to put a working on.
         ///
-        /// Deliberately biased away from busy yards. Beyond looking wrong, a
-        /// train moving through a yard wakes every car on the chain of occupied
-        /// tracks connected to it, which is the largest avoidable cost these
-        /// workings carry.
+        /// Any free track in the world, for now, which is enough to spawn
+        /// against but not where a passenger train belongs. Choosing platforms
+        /// is the timetable's job and comes with it. It should also lean away
+        /// from busy yards when it does: a train moving through one wakes every
+        /// car on the chain of occupied tracks connected to it, which is the
+        /// largest avoidable cost these workings carry.
         private static RailTrack? FindSpawnTrack(float wantedLength, System.Random random)
         {
             var candidates = new List<RailTrack>();
