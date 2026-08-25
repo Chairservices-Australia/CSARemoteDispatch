@@ -2160,20 +2160,37 @@ namespace DvMod.RemoteDispatch
         /// Asking here means a consist can be laid out facing the way it is
         /// going to go, which is worth doing because a spawned consist cannot be
         /// turned round afterwards.
-        public static bool? PreviewDeparture(RailTrack origin, string destinationTrackId)
+        public static bool? PreviewDeparture(RailTrack origin, string destinationTrackId) =>
+            PreviewDeparture(origin, destinationTrackId, out _);
+
+        /// As above, and reports what the better of the two roads costs, so a
+        /// caller can decline a journey that is out of all proportion to the
+        /// distance between its ends.
+        public static bool? PreviewDeparture(
+            RailTrack origin, string destinationTrackId, out float cost)
         {
+            cost = float.MaxValue;
             if (origin == null)
                 return null;
             var goals = RouteDestination.Goals(destinationTrackId);
             if (goals.Count == 0)
                 return null;
 
+            // The same rule the planner uses, including letting a road end on
+            // its own destination even when something is standing there.
+            //
+            // This asked for tracks occupied by "others" against a trainset ID
+            // of -1, which no trainset has - so every occupied track in the
+            // world counted, the destination included. Around a yard with stock
+            // standing in it that left only the long way round reachable, and
+            // because a road out of the end the loco faces beats a shorter one
+            // outright, the train was then committed to it.
             var occupiedByOthers = new HashSet<RailTrack>();
             var poweredByOthers = new HashSet<RailTrack>();
-            Occupancy.OccupiedTracksByOthers(-1, occupiedByOthers, poweredByOthers, requireFresh: true);
-            bool IsBlocked(TrackGraph.Step step) =>
-                occupiedByOthers.Contains(step.track)
-                && (!goals.Contains(step.track) || poweredByOthers.Contains(step.track));
+            Occupancy.OccupiedTracksByOthers(
+                int.MinValue, occupiedByOthers, poweredByOthers, requireFresh: true);
+            occupiedByOthers.ExceptWith(goals.Where(track => !poweredByOthers.Contains(track)));
+            bool IsBlocked(TrackGraph.Step step) => occupiedByOthers.Contains(step.track);
 
             float? CostOf(bool enteredViaIn)
             {
@@ -2191,9 +2208,16 @@ namespace DvMod.RemoteDispatch
             if (leavingByOut == null && leavingByIn == null)
                 return null;
             if (leavingByIn == null)
+            {
+                cost = leavingByOut!.Value;
                 return true;
+            }
             if (leavingByOut == null)
+            {
+                cost = leavingByIn.Value;
                 return false;
+            }
+            cost = Mathf.Min(leavingByOut.Value, leavingByIn.Value);
             return leavingByOut.Value <= leavingByIn.Value;
         }
 

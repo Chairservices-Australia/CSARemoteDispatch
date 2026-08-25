@@ -578,9 +578,22 @@ namespace DvMod.RemoteDispatch
         /// runs from here to there.
         private static Vector3? TravelDirectionFrom(RailTrack origin, string firstStopId)
         {
-            var leavesByOut = Routing.PreviewDeparture(origin, firstStopId);
+            var leavesByOut = Routing.PreviewDeparture(origin, firstStopId, out var cost);
             if (leavesByOut == null)
                 return null;
+
+            // A road wildly longer than the distance between its ends is a
+            // working sent the wrong way round the map. It is refused here
+            // rather than run, because once the consist is built facing that
+            // road it is committed to it: a road out of the end the loco faces
+            // beats a shorter one outright, so nothing later will reconsider.
+            var direct = StraightLineTo(origin, firstStopId);
+            if (direct > 1f && cost > Mathf.Max(direct * MaxRoadToDirectRatio, MinReasonableRoad))
+            {
+                Main.DebugLog(() => $"AI trains: {Mathf.RoundToInt(cost)}m of road to cover "
+                    + $"{Mathf.RoundToInt(direct)}m to {firstStopId}; looking elsewhere");
+                return null;
+            }
 
             // Entering by the in end is leaving by the out end; see TrackGraph.
             var step = new TrackGraph.Step(origin, leavesByOut.Value);
@@ -588,6 +601,32 @@ namespace DvMod.RemoteDispatch
                 - TrackGraph.EndPosition(TrackGraph.Flip(step));
             travel.y = 0f;
             return travel.sqrMagnitude < 0.01f ? (Vector3?)null : travel.normalized;
+        }
+
+        /// How much further than the crow flies a road may be before the
+        /// journey is declined, and the length below which no road is worth
+        /// questioning - a short hop between neighbouring platforms is several
+        /// times its straight line simply because the rails curve.
+        private const float MaxRoadToDirectRatio = 2.5f;
+        private const float MinReasonableRoad = 3000f;
+
+        /// Distance as the crow flies from a road to a destination, or zero
+        /// when either cannot be placed.
+        private static float StraightLineTo(RailTrack origin, string stopId)
+        {
+            if (origin == null || origin.curve == null || origin.curve.pointCount == 0)
+                return 0f;
+            var from = origin.curve[0].position;
+            var best = 0f;
+            foreach (var track in RouteDestination.Goals(stopId))
+            {
+                if (track == null || track.curve == null || track.curve.pointCount == 0)
+                    continue;
+                var distance = Vector3.Distance(from, track.curve[0].position);
+                if (best == 0f || distance < best)
+                    best = distance;
+            }
+            return best;
         }
 
         /// One way of laying the consist out, and which way up it is.
