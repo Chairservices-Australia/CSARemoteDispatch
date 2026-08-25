@@ -24,6 +24,15 @@ namespace DvMod.RemoteDispatch
         public bool aiTrainsEnabled = false;
         public int aiTrainsMax = 3;
 
+        /// Which steam locos may work these trains, as livery IDs separated by
+        /// commas. Empty means every steam loco the game has.
+        ///
+        /// Defaulted to the two big passenger engines. Left open, a rake of ten
+        /// coaches gets handed to whatever steam loco happens to be registered,
+        /// including the little shunting engines, which is neither the right
+        /// look nor enough locomotive to move it.
+        public string aiTrainsLocoIds = "LocoS282A, FEF-3";
+
         /// Tenders for steam locos added by other mods, as
         /// "locoLiveryId=tenderLiveryId" one per line.
         ///
@@ -210,6 +219,11 @@ namespace DvMod.RemoteDispatch
                 ? aiTrainsMessage
                 : $"{AiTrains.Count} on the map.");
 
+            GUILayout.Label("Steam locos allowed to work them (livery IDs, comma separated):");
+            aiTrainsLocoIds = GUILayout.TextField(aiTrainsLocoIds ?? "", GUILayout.Width(360f));
+            GUILayout.Label("Blank allows every steam loco, shunting engines included. Enable"
+                + " logging to see the IDs the game has registered.");
+
             GUILayout.Label("Tenders for steam locos from other mods, one \"loco=tender\" per line:");
             aiTrainsTenderPairs = GUILayout.TextArea(
                 aiTrainsTenderPairs ?? "", GUILayout.Width(360f), GUILayout.Height(48f));
@@ -225,6 +239,20 @@ namespace DvMod.RemoteDispatch
         override public void Save(UnityModManager.ModEntry entry)
         {
             Save<Settings>(this, entry);
+        }
+
+        /// Whether a steam loco of this livery may work an ambient train. An
+        /// empty list allows every one the game has.
+        public bool AllowsAiLoco(string locoLiveryId)
+        {
+            if (string.IsNullOrEmpty(aiTrainsLocoIds))
+                return true;
+            foreach (var part in aiTrainsLocoIds.Split(',', '\n'))
+            {
+                if (part.Trim() == locoLiveryId)
+                    return true;
+            }
+            return false;
         }
 
         /// The tender named against a loco's livery ID, or empty when none was.

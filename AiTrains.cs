@@ -153,6 +153,11 @@ namespace DvMod.RemoteDispatch
 
             foreach (var loco in steamLocos)
             {
+                if (!Main.settings.AllowsAiLoco(loco.id))
+                {
+                    Main.DebugLog(() => $"AI trains: steam loco '{loco.id}' not in the allowed list");
+                    continue;
+                }
                 var liveries = ConsistFor(loco, model);
                 groups.Add(new LocoGroup(loco.id, liveries));
                 Main.DebugLog(() => $"AI trains: steam loco group '{loco.id}' = "
@@ -160,7 +165,10 @@ namespace DvMod.RemoteDispatch
             }
 
             if (groups.Count == 0)
-                Main.DebugLog(() => "AI trains: no steam locomotives found.");
+            {
+                Main.DebugLog(() => "AI trains: no steam locomotives allowed. Found: "
+                    + string.Join(", ", steamLocos.Select(item => item.id).ToArray()));
+            }
             return groups;
         }
 

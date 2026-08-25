@@ -1,11 +1,9 @@
-using DV.HUD;
 using DV.Simulation.Cars;
 using LocoSim.Definitions;
 using LocoSim.Implementations;
 using System.Collections.Generic;
 using System.Linq;
 using UnityEngine;
-using ControlType = DV.HUD.InteriorControlsManager.ControlType;
 
 namespace DvMod.RemoteDispatch
 {
@@ -27,9 +25,20 @@ namespace DvMod.RemoteDispatch
         private SimController? sim;
         private BaseControlsOverrider? controls;
 
-        /// The boiler, when this is a steam loco. Held so the fireman can read
-        /// the water level without hunting for it every second.
+        /// The steam plant, when this is a steam loco: the parts of it the
+        /// fireman has to read and work.
+        ///
+        /// Held as ports rather than as cab controls. BaseControlsOverrider
+        /// looks like the way to work these - it has a GetControl that takes a
+        /// cylinder cock or an injector - but its map is built from a fixed
+        /// list that contains neither, so every one of those calls returned
+        /// null and did nothing. That is why the cocks never opened and a
+        /// piston blew. The ports behind them are reached instead.
         private Boiler? boiler;
+        private ManualOilingPoints? oilingPoints;
+        private LocoSim.Implementations.Port? cylinderCockPort;
+        private LocoSim.Implementations.Port? injectorPort;
+        private LocoSim.Implementations.Port? lubricatorRefillPort;
 
         /// The last values written, so both are moved gradually. A regulator
         /// slammed open or a brake slammed on is how a long train pulls itself
@@ -265,32 +274,35 @@ namespace DvMod.RemoteDispatch
                     firebox.AddCoal();
             }
 
-            // Damper and blower open enough to keep the fire working; the
-            // firedoor shut so it is not being cooled.
-            Set(ControlType.Damper, 1f);
-            Set(ControlType.Blower, 0.2f);
-            Set(ControlType.Firedoor, 0f);
-            Set(ControlType.Blowdown, 0f);
-
-            // The lubricator feeds the cylinders and the motion. Left shut, a
-            // steam loco runs dry and grinds itself apart.
-            Set(ControlType.Lubricator, 1f);
-
             // Cylinder cocks open when standing or barely moving, shut once
             // away. Steam condenses to water in a cold cylinder, and water does
             // not compress: shut cocks on a loco starting off is how a cylinder
             // end gets blown out. They have to be shut at speed or the loco
             // vents its boiler through them and makes no power at all.
             var speed = Mathf.Abs(loco!.GetForwardSpeed());
-            Set(ControlType.CylCock, speed < CylinderCockSpeed ? 1f : 0f);
+            cylinderCockPort?.ExternalValueUpdate(speed < CylinderCockSpeed ? 1f : 0f);
+
+            // Oil to the bearings and the motion. Run dry they squeal, and the
+            // simulation does real damage per revolution for it, so the oiling
+            // points are topped up well before they are empty rather than being
+            // allowed to run down and be caught late.
+            if (oilingPoints != null
+                && oilingPoints.lowestOilLevelNormalizedReadOut != null
+                && oilingPoints.lowestOilLevelNormalizedReadOut.Value < 0.5f)
+            {
+                oilingPoints.specialRequestExtIn?.ExternalValueUpdate(
+                    ManualOilingPoints.SR_INSTANT_REFILL_CODE);
+            }
+            lubricatorRefillPort?.ExternalValueUpdate(
+                MechanicalLubricator.SR_INSTANT_REFILL_CODE);
 
             // Water into the boiler when it is down, off when it is up. Left on
             // the whole time it drowns the fire; left off the crown drops and
             // the boiler is wrecked.
-            if (boiler != null)
+            if (boiler != null && injectorPort != null)
             {
                 var level = boiler.waterLevelReadOut?.Value ?? 1f;
-                Set(ControlType.Injector, level < 0.7f ? 0.6f : 0f);
+                injectorPort.ExternalValueUpdate(level < 0.7f ? 0.6f : 0f);
             }
 
             // Coal, water, oil and sand kept from running out, through the
@@ -301,13 +313,29 @@ namespace DvMod.RemoteDispatch
             var resources = sim!.resourceContainerController;
             if (resources != null && !resources.AreResourcesAbovePercentage(0.25f))
                 resources.RefillAllResourceContainers();
+
+            // Backstop, and named as one. The damper and the blower are cab
+            // controls with no component behind them to write at, so how well
+            // the fire draws with nobody in the cab is not something this can
+            // set. If pressure sags far enough that the working would stall on
+            // the road, the boiler is put back to nominal.
+            //
+            // How often this fires is the measure of whether the fire is
+            // actually drawing, so it says so rather than doing it quietly.
+            if (boiler?.pressureReadOut != null
+                && boiler.pressureReadOut.Value < MinWorkingPressureBar)
+            {
+                var was = boiler.pressureReadOut.Value;
+                boiler.waterChangeRequestedExtIn?.ExternalValueUpdate(
+                    Boiler.BOILER_WATER_AND_PRESSURE_NOMINAL_RANGE_SETUP);
+                Main.DebugLog(() =>
+                    $"AI driver on {loco!.ID}: pressure had fallen to {was:0.#} bar; restored");
+            }
         }
 
-        private void Set(ControlType type, float value)
-        {
-            var control = controls!.GetControl(type);
-            control?.Set(value);
-        }
+        /// Below this the loco cannot keep a train moving, so the backstop in
+        /// Fireman puts the boiler back rather than let the working stall.
+        private const float MinWorkingPressureBar = 8f;
 
         // ----------------------------------------------------------------
         // Finding the loco and its readings
@@ -339,15 +367,17 @@ namespace DvMod.RemoteDispatch
             if (sim == null || controls == null)
                 return false;
 
-            boiler = FindBoiler(sim);
+            FindSteamPlant(sim);
             LightUp();
             var found = loco;
             Main.DebugLog(() => $"AI driver on {found.ID}: boiler "
-                + (boiler == null ? "not found"
-                    : $"{boiler.pressureReadOut?.Value ?? 0f:0.#} bar, water "
+                + (boiler == null ? "none"
+                    : $"{boiler.pressureReadOut?.Value ?? 0f:0.#} bar/water "
                         + $"{boiler.waterLevelReadOut?.Value ?? 0f:0.00}")
-                + ", resources "
-                + (sim.resourceContainerController == null ? "not found" : "found"));
+                + $", cocks {(cylinderCockPort == null ? "none" : "ok")}"
+                + $", injector {(injectorPort == null ? "none" : "ok")}"
+                + $", oiling {(oilingPoints == null ? "none" : "ok")}"
+                + $", lubricator {(lubricatorRefillPort == null ? "none" : "ok")}");
             return true;
         }
 
@@ -382,24 +412,65 @@ namespace DvMod.RemoteDispatch
                 Boiler.BOILER_WATER_AND_PRESSURE_NOMINAL_RANGE_SETUP);
         }
 
-        /// The boiler this loco runs on, found by type rather than by port name.
+        /// The parts of the steam plant this driver works, found by type rather
+        /// than by port name.
         ///
         /// Names were the first attempt and were quietly wrong: matching ports
         /// by what they carried picked the injector's flow rate as the boiler
         /// water level and a refill inlet as the oil, so every reading was zero
-        /// and the fireman did nothing at all. The boiler is a component of the
-        /// simulation and can simply be asked for.
-        private static Boiler? FindBoiler(SimController sim)
+        /// and the fireman did nothing at all. Each of these is a component of
+        /// the simulation and can simply be asked for.
+        private void FindSteamPlant(SimController sim)
         {
-            var comps = sim.simFlow?.OrderedSimComps;
-            if (comps == null)
-                return null;
+            boiler = null;
+            oilingPoints = null;
+            cylinderCockPort = null;
+            injectorPort = null;
+            lubricatorRefillPort = null;
+
+            var flow = sim.simFlow;
+            var comps = flow?.OrderedSimComps;
+            if (flow == null || comps == null)
+                return;
+
             foreach (var comp in comps)
             {
-                if (comp is Boiler found)
-                    return found;
+                switch (comp)
+                {
+                case Boiler found:
+                    boiler = found;
+                    injectorPort = PortBehind(flow, found.injectorControl);
+                    break;
+                case ReciprocatingSteamEngine engine:
+                    cylinderCockPort = PortBehind(flow, engine.cylinderCockControl);
+                    break;
+                case ManualOilingPoints oiling:
+                    oilingPoints = oiling;
+                    break;
+                case MechanicalLubricator lubricator:
+                    // Its special-request port is private, unlike the manual
+                    // oiling points', so it is picked out of the component's
+                    // own port list instead.
+                    lubricatorRefillPort = lubricator.GetAllPorts()?.FirstOrDefault(
+                        port => port != null && port.id != null
+                            && port.id.IndexOf("SPECIAL_REQUEST",
+                                System.StringComparison.OrdinalIgnoreCase) >= 0);
+                    break;
+                }
             }
-            return null;
+        }
+
+        /// The writable port a component's reference points at.
+        ///
+        /// A PortReference is the reading end - writing through one is refused
+        /// unless that component owns the value - so the port itself is looked
+        /// up by the ID the reference carries.
+        private static LocoSim.Implementations.Port? PortBehind(
+            SimulationFlow flow, PortReference? reference)
+        {
+            if (reference == null || string.IsNullOrEmpty(reference.id))
+                return null;
+            return flow.TryGetPort(reference.id, out var port) ? port : null;
         }
 
         /// Let go of the loco, so a working whose cars were taken apart is
@@ -410,6 +481,10 @@ namespace DvMod.RemoteDispatch
             sim = null;
             controls = null;
             boiler = null;
+            oilingPoints = null;
+            cylinderCockPort = null;
+            injectorPort = null;
+            lubricatorRefillPort = null;
         }
     }
 
