@@ -114,6 +114,13 @@ namespace DvMod.RemoteDispatch
 
         private static void Stop()
         {
+            // Ambient workings are not part of the world's state, so a mod being
+            // turned off takes them with it. On world unload the cars are
+            // already being destroyed and the roster is only dropped: asking the
+            // spawner to delete them would reach into a scene that is going.
+            if (!UnloadWatcher.isUnloading && !UnloadWatcher.isQuitting)
+                AiTrains.DespawnAll();
+            AiTrains.Reset();
             CarUpdater.Stop();
             Updater.Destroy();
             HttpServer.Destroy();

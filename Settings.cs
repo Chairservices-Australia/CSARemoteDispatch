@@ -18,6 +18,21 @@ namespace DvMod.RemoteDispatch
         public bool showUndiscoveredLocomotives = false;
         public bool enableLogging = false;
 
+        /// Ambient passenger workings: steam trains that run between stations to
+        /// give the map some life. They never take a job, and they cost roughly
+        /// what one more actively-driven train costs, so the count is capped.
+        public bool aiTrainsEnabled = false;
+        public int aiTrainsMax = 3;
+
+        /// Tenders for steam locos added by other mods, as
+        /// "locoLiveryId=tenderLiveryId" one per line.
+        ///
+        /// Nothing on a livery records which tender belongs to it - the game
+        /// pairs them in authored lists - so a custom loco that needs one has to
+        /// be told. The game's own heavy steamer is handled without an entry.
+        /// Turn logging on to see the livery IDs the game has registered.
+        public string aiTrainsTenderPairs = "";
+
         /// A picture drawn under the railway on the map, and the world metres
         /// its corners sit at. See MapOverlay for why this is a picture you
         /// supply rather than one the mod can draw for you.
@@ -38,6 +53,7 @@ namespace DvMod.RemoteDispatch
         private string uncommittedMinZ = "initial";
         private string uncommittedMaxZ = "initial";
         private string message = "";
+        private string aiTrainsMessage = "";
         private bool capturingSignalHudHotkey;
 
         public bool IsCapturingSignalHudHotkey => capturingSignalHudHotkey;
@@ -159,6 +175,48 @@ namespace DvMod.RemoteDispatch
                 + " can be lined up against something rather than guessed at.");
 
             GUILayout.Space(6f);
+            GUILayout.Label("Ambient passenger trains:");
+            GUILayout.Label("Steam-hauled passenger workings that run between stations and are"
+                + " removed when they finish. They never take a job or a job track. Each one"
+                + " costs about what another driven train costs, in a session as well as here.");
+            aiTrainsEnabled = GUILayout.Toggle(aiTrainsEnabled, "Run ambient passenger trains");
+
+            GUILayout.BeginHorizontal(GUILayout.ExpandWidth(false));
+            GUILayout.Label("How many at once", GUILayout.Width(130f));
+            aiTrainsMax = Mathf.RoundToInt(GUILayout.HorizontalSlider(
+                aiTrainsMax, 1f, 8f, GUILayout.Width(200f)));
+            GUILayout.Label(aiTrainsMax.ToString(), GUILayout.Width(50f));
+            GUILayout.EndHorizontal();
+
+            // Until the timetable drives them, this is the only way to put one
+            // on the map - and it stays useful after that for checking a spawn
+            // without waiting for the schedule to come round.
+            GUILayout.BeginHorizontal(GUILayout.ExpandWidth(false));
+            if (GUILayout.Button("Spawn one now", GUILayout.Width(150f)))
+            {
+                var spawned = AiTrains.Spawn(new System.Random());
+                aiTrainsMessage = spawned == null
+                    ? "Nothing spawned - no steam loco available, or no free track long enough."
+                    : $"Spawned {spawned.id} ({spawned.cars.Count} cars).";
+            }
+            if (GUILayout.Button("Remove all", GUILayout.Width(150f)))
+            {
+                var removed = AiTrains.Count;
+                AiTrains.DespawnAll();
+                aiTrainsMessage = $"Removed {removed} working(s).";
+            }
+            GUILayout.EndHorizontal();
+            GUILayout.Label(aiTrainsMessage.Length > 0
+                ? aiTrainsMessage
+                : $"{AiTrains.Count} on the map.");
+
+            GUILayout.Label("Tenders for steam locos from other mods, one \"loco=tender\" per line:");
+            aiTrainsTenderPairs = GUILayout.TextArea(
+                aiTrainsTenderPairs ?? "", GUILayout.Width(360f), GUILayout.Height(48f));
+            GUILayout.Label("Only needed for a loco that hauls a separate tender. Enable logging"
+                + " and reload the world to list the livery IDs the game has registered.");
+
+            GUILayout.Space(6f);
             enableLogging = GUILayout.Toggle(enableLogging, "Enable logging");
 
             GUILayout.EndVertical();
@@ -167,6 +225,24 @@ namespace DvMod.RemoteDispatch
         override public void Save(UnityModManager.ModEntry entry)
         {
             Save<Settings>(this, entry);
+        }
+
+        /// The tender named against a loco's livery ID, or empty when none was.
+        /// Parsed on each ask rather than kept: the roster is built once per
+        /// world load, so this runs a handful of times in a session.
+        public string TenderLiveryIdFor(string locoLiveryId)
+        {
+            if (string.IsNullOrEmpty(aiTrainsTenderPairs) || string.IsNullOrEmpty(locoLiveryId))
+                return "";
+            foreach (var line in aiTrainsTenderPairs.Split('\n'))
+            {
+                var parts = line.Split('=');
+                if (parts.Length != 2)
+                    continue;
+                if (parts[0].Trim() == locoLiveryId)
+                    return parts[1].Trim();
+            }
+            return "";
         }
     }
 
