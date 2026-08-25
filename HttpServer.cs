@@ -149,6 +149,9 @@ namespace DvMod.RemoteDispatch
             case "mapOverlay":
                 await HandleMapOverlayRequest(context).ConfigureAwait(false);
                 break;
+            case "aiTrain":
+                await HandleAiTrainRequest(context).ConfigureAwait(false);
+                break;
             case "station":
                 Render200(context, ContentTypes.Json, await Updater.RunOnMainThread(
                     Stations.GetStationJSON).ConfigureAwait(false));
@@ -242,6 +245,69 @@ namespace DvMod.RemoteDispatch
         ///      where {stops} is one destination or several separated by "|".
         ///      A destination is a track ID or a junction ("J-482").
         /// POST /route/{routeId}/clear        release a route and its junctions
+        /// Ambient workings: what is running, and putting one somewhere on
+        /// purpose.
+        ///
+        /// The scheduler decides where these start, which is no help when you
+        /// want to stand at a particular platform and watch one work. A spawn
+        /// can be asked for at a named road instead:
+        ///
+        ///     GET  /aiTrain                      what is running now
+        ///     POST /aiTrain/spawn?origin=HB-F4SP put one there
+        ///     POST /aiTrain/{id}/remove          take one away
+        private static async Task HandleAiTrainRequest(HttpListenerContext context)
+        {
+            var segments = context.Request.Url.Segments;
+            var post = context.Request.HttpMethod == "POST";
+
+            if (segments.Length == 2 && !post)
+            {
+                Render200(context, ContentTypes.Json, await Updater.RunOnMainThread(
+                    () => AiTrains.StatusJson().ToString(Formatting.None)).ConfigureAwait(false));
+                return;
+            }
+
+            if (segments.Length == 3 && post && segments[2].TrimEnd('/') == "spawn")
+            {
+                var origin = context.Request.QueryString.Get("origin");
+                var result = await Updater.RunOnMainThread(() =>
+                {
+                    if (!AiTrains.Enabled)
+                        return "Ambient trains are turned off.";
+                    var train = AiTrains.Spawn(new System.Random(), origin);
+                    return train == null
+                        ? "Nothing spawned. The road may be occupied, too short, or not a"
+                            + " passenger road. Turn on logging for the reason."
+                        : $"Spawned {train.id}: {train.cars.Count} cars, calling at "
+                            + string.Join(", ", train.stops.ToArray());
+                }).ConfigureAwait(false);
+                Render200(context, ContentTypes.Json,
+                    new JObject(new JProperty("result", result)).ToString(Formatting.None));
+                return;
+            }
+
+            if (segments.Length == 4 && post && segments[3].TrimEnd('/') == "remove")
+            {
+                var id = segments[2].TrimEnd('/');
+                var removed = await Updater.RunOnMainThread(() =>
+                {
+                    var train = AiTrains.All.FirstOrDefault(item => item.id == id);
+                    if (train == null)
+                        return false;
+                    AiTrains.Despawn(train);
+                    return true;
+                }).ConfigureAwait(false);
+                if (removed)
+                    Render200(context, ContentTypes.Json,
+                        new JObject(new JProperty("result", "Removed " + id)).ToString(Formatting.None));
+                else
+                    RenderError(context, 404, "No ambient working \"" + id + "\".");
+                return;
+            }
+
+            RenderEmpty(context, 404);
+        }
+
         private static async Task HandleRouteRequest(HttpListenerContext context)
         {
             var url = context.Request.Url;

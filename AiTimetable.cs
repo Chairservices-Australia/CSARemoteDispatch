@@ -170,11 +170,19 @@ namespace DvMod.RemoteDispatch
         /// Calls after the first are chosen for lying further along than the one
         /// before, measured from the start, so a working reads as going
         /// somewhere rather than wandering between neighbours.
-        public static Itinerary? Compose(System.Random random)
+        public static Itinerary? Compose(System.Random random) => Compose(random, null);
+
+        /// As Compose, but starting from a named station road. Used to put a
+        /// working somewhere in particular to watch what it does, rather than
+        /// waiting for one to be scheduled there.
+        public static Itinerary? Compose(System.Random random, string? originStopId)
         {
             var all = Stations;
             if (all.Count < 2)
                 return null;
+
+            if (!string.IsNullOrEmpty(originStopId))
+                return ComposeFrom(random, originStopId!);
 
             // A working is only ever started at a real station road. Passenger
             // Jobs' rural platforms are sections of open main line: putting a
@@ -286,6 +294,84 @@ namespace DvMod.RemoteDispatch
                     + $" from {origin.yardId}; wanted {MinCalls}");
                 return null;
             }
+            return itinerary;
+        }
+
+        /// A working starting from one named road, whatever the scheduler would
+        /// have picked. The calls after it are chosen exactly as usual.
+        private static Itinerary? ComposeFrom(System.Random random, string originStopId)
+        {
+            var origin = Stations.FirstOrDefault(station =>
+                station.platforms.Contains(originStopId) || station.sidings.Contains(originStopId));
+
+            // A track ID has a long form and a short one - "HB-F-04-SP" and
+            // "HB-F4SP" name the same rails - and which one is to hand depends
+            // on where it was read. Anything naming the same rails is accepted.
+            if (origin == null)
+            {
+                var wantedGoals = RouteDestination.Goals(originStopId);
+                if (wantedGoals.Count > 0)
+                {
+                    foreach (var station in Stations)
+                    {
+                        var match = station.sidings.Concat(station.platforms).FirstOrDefault(
+                            stop => RouteDestination.Goals(stop).Overlaps(wantedGoals));
+                        if (match == null)
+                            continue;
+                        originStopId = match;
+                        origin = station;
+                        break;
+                    }
+                }
+            }
+
+            if (origin == null)
+            {
+                Main.DebugLog(() =>
+                    $"AI timetable: '{originStopId}' is not a passenger road this knows");
+                return null;
+            }
+            if (!IsClear(originStopId))
+            {
+                Main.DebugLog(() => $"AI timetable: '{originStopId}' is occupied");
+                return null;
+            }
+
+            var others = Stations.Where(station => station != origin).ToList();
+            if (others.Count == 0)
+                return null;
+
+            var itinerary = new Itinerary
+            {
+                originTrackId = originStopId,
+                originYardId = origin.yardId,
+            };
+            itinerary.yardIds.Add(origin.yardId);
+
+            var wanted = random.Next(MinCalls, MaxCalls + 1);
+            var pool = others.ToList();
+            while (itinerary.stops.Count < wanted && pool.Count > 0)
+            {
+                var index = random.Next(pool.Count);
+                var station = pool[index];
+                pool.RemoveAt(index);
+                var preferSiding = itinerary.stops.Count == wanted - 1;
+                if (preferSiding && !CanStartHere(station))
+                    continue;   // it stands here until it is taken away
+                var road = PickRoad(station, preferSiding, random);
+                if (string.IsNullOrEmpty(road))
+                    continue;
+                itinerary.stops.Add(road);
+                itinerary.yardIds.Add(station.yardId);
+            }
+
+            if (itinerary.stops.Count < MinCalls)
+            {
+                Main.DebugLog(() => $"AI timetable: only {itinerary.stops.Count} clear call(s)"
+                    + $" from {originStopId}; wanted {MinCalls}");
+                return null;
+            }
+            Reorder(itinerary, origin.position);
             return itinerary;
         }
 

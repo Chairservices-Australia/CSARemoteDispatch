@@ -85,6 +85,45 @@ namespace DvMod.RemoteDispatch
         public static IEnumerable<AiTrain> All => active.Values;
         public static int Count => active.Count;
 
+        /// What every working is doing, in enough detail to tell a train that is
+        /// held at a signal from one whose fire has gone out.
+        public static JArray StatusJson()
+        {
+            var result = new JArray();
+            foreach (var train in active.Values)
+            {
+                var route = string.IsNullOrEmpty(train.routeId)
+                    ? null : Routing.GetRoute(train.routeId);
+                var loco = train.cars.FirstOrDefault(car =>
+                    car != null && car.GetComponent<SimController>() != null);
+                var sim = loco == null ? null : loco.GetComponent<SimController>();
+                var boiler = AiDriver.BoilerOf(sim);
+
+                result.Add(new JObject(
+                    new JProperty("id", train.id),
+                    new JProperty("cars", train.cars.Count),
+                    new JProperty("loco", loco == null ? "none" : loco.ID),
+                    new JProperty("livery", loco == null ? "" : loco.carLivery.id),
+                    new JProperty("aliveSeconds", Mathf.RoundToInt(Time.time - train.spawnedAt)),
+                    new JProperty("speedKph", loco == null ? 0f
+                        : Mathf.Round(Mathf.Abs(loco.GetForwardSpeed()) * 3.6f * 10f) / 10f),
+                    new JProperty("boilerBar", boiler?.pressureReadOut == null ? -1f
+                        : Mathf.Round(boiler.pressureReadOut.Value * 10f) / 10f),
+                    new JProperty("boilerWater", boiler?.waterLevelReadOut == null ? -1f
+                        : Mathf.Round(boiler.waterLevelReadOut.Value * 100f) / 100f),
+                    new JProperty("throttle", sim?.controlsOverrider?.Throttle?.Value ?? -1f),
+                    new JProperty("brake", sim?.controlsOverrider?.Brake?.Value ?? -1f),
+                    new JProperty("reverser", sim?.controlsOverrider?.Reverser?.Value ?? -1f),
+                    new JProperty("stops", new JArray(train.stops.ToArray())),
+                    new JProperty("routeId", train.routeId),
+                    new JProperty("routeStatus", route == null ? "none" : route.status.ToString()),
+                    new JProperty("routeMessage", route?.message ?? ""),
+                    new JProperty("destination", route?.destinationTrackId ?? ""),
+                    new JProperty("stopIndex", route?.stopIndex ?? -1)));
+            }
+            return result;
+        }
+
         /// True when ambient workings should exist at all: turned on, world
         /// loaded, and this instance is the one that owns the world.
         public static bool Enabled =>
@@ -302,7 +341,10 @@ namespace DvMod.RemoteDispatch
         /// Put a working on the map. Returns null when there was nowhere to put
         /// it, which is not an error: the yards are busy and it will be tried
         /// again later.
-        public static AiTrain? Spawn(System.Random random)
+        public static AiTrain? Spawn(System.Random random) => Spawn(random, null);
+
+        /// As Spawn, but starting from a named station road when one is given.
+        public static AiTrain? Spawn(System.Random random, string? originStopId)
         {
             if (!Enabled)
                 return null;
@@ -314,7 +356,7 @@ namespace DvMod.RemoteDispatch
             if (plan == null)
                 return null;
 
-            var itinerary = AiTimetable.Compose(random);
+            var itinerary = AiTimetable.Compose(random, originStopId);
             if (itinerary == null)
                 return null;
 

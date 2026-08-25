@@ -420,6 +420,21 @@ namespace DvMod.RemoteDispatch
         /// water level and a refill inlet as the oil, so every reading was zero
         /// and the fireman did nothing at all. Each of these is a component of
         /// the simulation and can simply be asked for.
+        /// The boiler on a loco, for anything that wants to report on one
+        /// without driving it.
+        public static Boiler? BoilerOf(SimController? sim)
+        {
+            var comps = sim?.simFlow?.OrderedSimComps;
+            if (comps == null)
+                return null;
+            foreach (var comp in comps)
+            {
+                if (comp is Boiler found)
+                    return found;
+            }
+            return null;
+        }
+
         private void FindSteamPlant(SimController sim)
         {
             boiler = null;
