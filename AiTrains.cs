@@ -413,32 +413,37 @@ namespace DvMod.RemoteDispatch
                 MinCoaches, MaxCoaches);
             var consist = BuildConsist(plan.Value, coaches);
 
-            var flip = forceFlip ?? LocoLeadingFlip(track, itinerary.stops[0]);
-            if (flip == null)
+            // Which way the road out of here runs, before there is a train to
+            // ask. Everything about how the consist is laid out follows from
+            // this one vector.
+            var travel = TravelDirectionFrom(track, itinerary.stops[0]);
+            if (travel == null)
                 return null;   // no road out of here to the first call
+
+            var locoPrefab = plan.Value.group.liveries[0].prefab;
+            var layout = ChooseLayout(consist, track, travel.Value, locoPrefab, forceFlip);
+            if (layout == null)
+                return null;
 
             // playerSpawnedCars: true is not cosmetic. A loco spawned any other
             // way registers a debt tracker with LocoDebtController, and the
             // player is then billed for the fuel and damage of a train they
             // never asked for. Player-spawned cars get a dummy tracker instead.
-            var cars = carSpawner.SpawnCarTypesOnTrack(
-                consist,
-                carsOrientationReversed: null,
-                railTrack: track,
+            var cars = carSpawner.SpawnCars(
+                layout.Value.data,
                 preventAutoCoupleOnLastCars: true,
                 applyHandbrakeOnLastCars: false,
-                startSpan: 0.0,
-                flipTrainConsist: flip.Value,
                 playerSpawnedCars: true);
 
             if (cars == null || cars.Count == 0)
                 return null;
+            var flip = layout.Value.flipped;
 
             var id = "ai" + nextId++;
             var train = new AiTrain(id, cars, itinerary.stops)
             {
                 originTrackId = itinerary.originTrackId,
-                spawnFlipped = flip.Value,
+                spawnFlipped = flip,
             };
             active[id] = train;
             foreach (var car in cars.Where(car => car != null))
@@ -568,39 +573,100 @@ namespace DvMod.RemoteDispatch
             return Vector3.Dot(alongTrain.normalized, along.Value) > 0f;
         }
 
-        /// Which way up to lay the consist so the loco leads, or null when no
-        /// road runs from this track to the first call.
-        ///
-        /// The spawner lays a consist along the track from its "in" end
-        /// upwards, and reverses the list first unless it is told to flip - so
-        /// flipping puts the first livery, which is the loco, at the in end.
-        /// Whether that is the leading end depends on which way the train
-        /// leaves: a path step entered via the in end is one that leaves by the
-        /// out end, so the loco belongs at the out end and the list is not
-        /// flipped.
-        ///
-        /// Worked out before the cars exist rather than after. A consist that
-        /// has been spawned cannot be turned round, so getting this wrong would
-        /// mean deleting a train and building it again.
-        private static bool? LocoLeadingFlip(RailTrack origin, string firstStopId)
+        /// The direction a train standing on this road will travel when it
+        /// leaves for its first call, as a world vector, or null when no road
+        /// runs from here to there.
+        private static Vector3? TravelDirectionFrom(RailTrack origin, string firstStopId)
         {
-            var goals = RouteDestination.Goals(firstStopId);
-            if (goals.Count == 0)
-                return null;
-
-            // The planner's own answer, made with the planner's own costs, so
-            // the consist is laid out facing the way the road it is about to be
-            // given actually goes. Working it out here with simpler rules is
-            // what kept putting the loco at the wrong end.
             var leavesByOut = Routing.PreviewDeparture(origin, firstStopId);
             if (leavesByOut == null)
                 return null;
 
-            // The spawner lays the consist from the track's in end upwards and
-            // reverses the list first unless told to flip, so flipping puts the
-            // loco - the first livery - at the in end. Flipping also turns every
-            // car round, so either way the loco ends up facing the way it goes.
-            return !leavesByOut.Value;
+            // Entering by the in end is leaving by the out end; see TrackGraph.
+            var step = new TrackGraph.Step(origin, leavesByOut.Value);
+            var travel = TrackGraph.EndPosition(step)
+                - TrackGraph.EndPosition(TrackGraph.Flip(step));
+            travel.y = 0f;
+            return travel.sqrMagnitude < 0.01f ? (Vector3?)null : travel.normalized;
+        }
+
+        /// One way of laying the consist out, and which way up it is.
+        private readonly struct Layout
+        {
+            public readonly CarSpawner.SpawnData data;
+            public readonly bool flipped;
+
+            public Layout(CarSpawner.SpawnData data, bool flipped)
+            {
+                this.data = data;
+                this.flipped = flipped;
+            }
+        }
+
+        /// Lay the consist out both ways up and take the one that actually puts
+        /// the loco at the front, facing the way the train is going.
+        ///
+        /// Measured from the spawner's own answer rather than reasoned about.
+        /// Every previous attempt at this worked out which way up the consist
+        /// ought to go by following what the spawner does to the list - it
+        /// reverses it unless told to flip, and negates every car's facing when
+        /// it is - and every one of them got a train that pushed its coaches.
+        /// The spawner will say exactly where each car lands and which way it
+        /// points if it is simply asked twice, so it is asked.
+        private static Layout? ChooseLayout(
+            List<TrainCarLivery> consist, RailTrack track, Vector3 travel,
+            GameObject locoPrefab, bool? forceFlip)
+        {
+            Layout? fallback = null;
+            foreach (var flip in forceFlip.HasValue
+                ? new[] { forceFlip.Value } : new[] { false, true })
+            {
+                var data = CarSpawner.GetTrackMiddleBasedSpawnData(
+                    consist, null, track, 0.0, flip);
+                if (data.result != CarSpawner.SpawnDataResult.OK
+                    || data.carData == null || data.carData.Length == 0)
+                    continue;
+
+                var candidate = new Layout(data, flip);
+                fallback = fallback ?? candidate;
+
+                var loco = -1;
+                for (var i = 0; i < data.carData.Length; i++)
+                {
+                    if (data.carData[i].prefab == locoPrefab)
+                    {
+                        loco = i;
+                        break;
+                    }
+                }
+                if (loco < 0)
+                    continue;
+
+                // Ahead of the middle of the train in the direction of travel,
+                // and pointing that way itself. Both, because a loco can sit at
+                // the leading end and still face backwards.
+                var centre = Vector3.zero;
+                foreach (var car in data.carData)
+                    centre += car.position;
+                centre /= data.carData.Length;
+
+                var ahead = data.carData[loco].position - centre;
+                ahead.y = 0f;
+                var facing = data.carData[loco].forward;
+                facing.y = 0f;
+
+                var leads = Vector3.Dot(ahead, travel) > 0f;
+                var faces = Vector3.Dot(facing, travel) > 0f;
+                Main.DebugLog(() => $"AI trains: layout flip={flip} puts the loco "
+                    + (leads ? "in front" : "at the back") + " facing "
+                    + (faces ? "forward" : "backward"));
+                if (leads && faces)
+                    return candidate;
+            }
+
+            // Neither way up satisfies both - a single-car working has no
+            // "ahead of the middle" to speak of - so take whichever laid out.
+            return fallback;
         }
 
         private static string TrackName(RailTrack track)
