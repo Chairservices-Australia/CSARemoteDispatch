@@ -571,9 +571,21 @@ namespace DvMod.RemoteDispatch
                 return true;    // leaves by the in end: loco at the in end
             if (viaOut == null)
                 return false;   // leaves by the out end: loco at the out end
+
             // Both ends reach it, which a loop or a double-ended yard allows.
-            // Take the shorter road, the way the router will.
-            return viaIn.Count <= viaOut.Count ? false : true;
+            // Take the shorter road, measured the way the router measures it.
+            // Counting components instead put a road of a few long ones ahead
+            // of one made of many short ones, which is how the loco kept coming
+            // out at the wrong end of a train leaving a large station.
+            return PathLength(viaIn) <= PathLength(viaOut) ? false : true;
+        }
+
+        private static float PathLength(List<TrackGraph.Step> path)
+        {
+            var total = 0f;
+            foreach (var step in path)
+                total += TrackGraph.TrackLength(step.track);
+            return total;
         }
 
         private static string TrackName(RailTrack track)
@@ -601,6 +613,28 @@ namespace DvMod.RemoteDispatch
         /// every five seconds this is a minute of trying, which is long enough
         /// to outlast a platform being occupied or a crossing held.
         private const int RoadlessPassesBeforeRetiring = 12;
+
+        /// A working to build again the other way up, once the road it was
+        /// standing on is clear of the consist that has just been removed.
+        private sealed class Rebuild
+        {
+            public readonly string origin;
+            public readonly bool flip;
+            public int attemptsLeft;
+
+            public Rebuild(string origin, bool flip, int attemptsLeft)
+            {
+                this.origin = origin;
+                this.flip = flip;
+                this.attemptsLeft = attemptsLeft;
+            }
+        }
+
+        private static Rebuild? pendingRebuild;
+
+        /// Passes to keep trying the rebuild for. The road usually reads clear
+        /// on the next one; a few in hand covers a slow removal.
+        private const int RebuildAttempts = 4;
 
         private static float nextSpawnTime;
         private static readonly System.Random random = new System.Random();
@@ -683,6 +717,30 @@ namespace DvMod.RemoteDispatch
                 Despawn(train);
             }
 
+            // A working that came out backwards, put back the other way up.
+            // Ahead of any new one: it has a platform standing empty waiting
+            // for it, and something else taking that road would strand it.
+            if (pendingRebuild != null)
+            {
+                var rebuilt = Spawn(random, pendingRebuild.origin, pendingRebuild.flip);
+                if (rebuilt != null)
+                {
+                    // Already known to be the right way round; checking it again
+                    // could only send it back round this same loop.
+                    rebuilt.MarkOrientationChecked();
+                    Main.DebugLog(() =>
+                        $"AI train {rebuilt.id} rebuilt at {pendingRebuild!.origin}");
+                    pendingRebuild = null;
+                }
+                else if (--pendingRebuild.attemptsLeft <= 0)
+                {
+                    Main.DebugLog(() => "AI trains: gave up rebuilding at "
+                        + pendingRebuild!.origin);
+                    pendingRebuild = null;
+                }
+                return;
+            }
+
             if (Count >= Mathf.Max(1, Main.settings.aiTrainsMax))
                 return;
             if (Time.time < nextSpawnTime)
@@ -742,8 +800,19 @@ namespace DvMod.RemoteDispatch
                 train.orientationChecked = true;
                 if (!LocoLeads(train, route))
                 {
-                    Main.DebugLog(() => $"AI train {train.id} is propelling: the loco is at "
-                        + "the back of the road it was given");
+                    // Built the wrong way round. It cannot be turned, so it is
+                    // built again the other way - but not here. Deleting a
+                    // consist and immediately spawning another on the road it
+                    // was standing on fails every time, because its own cars are
+                    // still being removed and the road still reads as occupied.
+                    // The rebuild is left for a later pass, by which time they
+                    // have actually gone.
+                    Main.DebugLog(() => $"AI train {train.id} is propelling; "
+                        + "will be built the other way round");
+                    pendingRebuild = new Rebuild(
+                        train.originTrackId, !train.spawnFlipped, RebuildAttempts);
+                    Despawn(train);
+                    return false;
                 }
             }
             return true;
@@ -802,6 +871,7 @@ namespace DvMod.RemoteDispatch
             nextId = 1;
             nextSpawnTime = 0f;
             coachLiveries = null;
+            pendingRebuild = null;
             AiTimetable.Reset();
             AiDrivers.Reset();
         }
