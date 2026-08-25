@@ -36,6 +36,7 @@ namespace DvMod.RemoteDispatch
         /// piston blew. The ports behind them are reached instead.
         private Boiler? boiler;
         private ManualOilingPoints? oilingPoints;
+        private ReciprocatingSteamEngine? engine;
         private LocoSim.Implementations.Port? cylinderCockPort;
         private LocoSim.Implementations.Port? injectorPort;
         private LocoSim.Implementations.Port? lubricatorRefillPort;
@@ -127,10 +128,6 @@ namespace DvMod.RemoteDispatch
 
         private const float DwellSeconds = 45f;
 
-        /// Below this, in m/s, the cylinder cocks are held open to drain any
-        /// water that has condensed in the cylinders. About 7 km/h.
-        private const float CylinderCockSpeed = 2f;
-
         // ----------------------------------------------------------------
         // Driving
         // ----------------------------------------------------------------
@@ -147,6 +144,7 @@ namespace DvMod.RemoteDispatch
             // return early. A code started as a train pulled up would otherwise
             // be left half sounded, with the whistle stuck open.
             controls!.Horn?.Set(WhistleValue(now));
+            WorkCylinderCocks();
 
             if (now >= nextFiremanTime)
             {
@@ -184,6 +182,46 @@ namespace DvMod.RemoteDispatch
             Whistle(now, route, speed, target);
             Drive(speed, target);
         }
+
+        /// Hold the cylinder cocks open until the water is actually out of the
+        /// cylinders, and shut them once it is.
+        ///
+        /// Driven from how much water the engine says is in there rather than
+        /// from speed, which is what the simulation itself measures. Damage is
+        /// taken only while the engine is chuffing with the cocks shut and
+        /// water still present, so keeping them open until it reads clear is
+        /// exactly enough and no more.
+        ///
+        /// Speed was the wrong measure: cocks shut at a fixed speed opened them
+        /// "briefly", as the cylinders were still full when the loco passed it.
+        /// Cutting steam to drain first would have been worse still - water
+        /// leaves twenty times faster with the regulator open than shut, so the
+        /// draining is meant to happen while it works, which is what a driver
+        /// does with the cocks open on the way out of a platform.
+        private void WorkCylinderCocks()
+        {
+            if (cylinderCockPort == null)
+                return;
+
+            var water = engine?.waterInCylindersNormalizedReadOut?.Value ?? 0f;
+            var standing = Mathf.Abs(loco!.GetForwardSpeed()) < StoppedSpeed;
+
+            // Hysteresis, so they do not chatter open and shut as the reading
+            // crosses a single figure.
+            if (cocksOpen)
+                cocksOpen = standing || water > CocksShutBelowWater;
+            else
+                cocksOpen = standing || water > CocksOpenAboveWater;
+
+            cylinderCockPort.ExternalValueUpdate(cocksOpen ? 1f : 0f);
+        }
+
+        private bool cocksOpen = true;
+
+        /// Water in the cylinders, as the engine reads it, at which the cocks
+        /// are opened and at which they may be shut again.
+        private const float CocksOpenAboveWater = 0.05f;
+        private const float CocksShutBelowWater = 0.01f;
 
         /// Sound the whistle where a driver would: before starting away, on the
         /// run in to a call, and at intervals while out on the road.
@@ -397,14 +435,6 @@ namespace DvMod.RemoteDispatch
             controls!.AirPump?.Set(1f);
             controls.Dynamo?.Set(1f);
 
-            // Cylinder cocks open when standing or barely moving, shut once
-            // away. Steam condenses to water in a cold cylinder, and water does
-            // not compress: shut cocks on a loco starting off is how a cylinder
-            // end gets blown out. They have to be shut at speed or the loco
-            // vents its boiler through them and makes no power at all.
-            var speed = Mathf.Abs(loco!.GetForwardSpeed());
-            cylinderCockPort?.ExternalValueUpdate(speed < CylinderCockSpeed ? 1f : 0f);
-
             // Oil to the bearings and the motion. Run dry they squeal, and the
             // simulation does real damage per revolution for it, so the oiling
             // points are topped up well before they are empty rather than being
@@ -562,6 +592,7 @@ namespace DvMod.RemoteDispatch
         {
             boiler = null;
             oilingPoints = null;
+            engine = null;
             cylinderCockPort = null;
             injectorPort = null;
             lubricatorRefillPort = null;
@@ -580,8 +611,9 @@ namespace DvMod.RemoteDispatch
                     injectorPort = PortBehind(flow, found.injectorControl)
                         ?? PortNamed(flow, "INJECTOR");
                     break;
-                case ReciprocatingSteamEngine engine:
-                    cylinderCockPort = PortBehind(flow, engine.cylinderCockControl)
+                case ReciprocatingSteamEngine found:
+                    engine = found;
+                    cylinderCockPort = PortBehind(flow, found.cylinderCockControl)
                         // Worth a second way of asking. Admitting steam to a
                         // cold cylinder full of condensed water is what blows a
                         // cylinder end out, and water does not compress, so a
@@ -641,6 +673,8 @@ namespace DvMod.RemoteDispatch
             controls = null;
             boiler = null;
             oilingPoints = null;
+            engine = null;
+            cocksOpen = true;
             cylinderCockPort = null;
             injectorPort = null;
             lubricatorRefillPort = null;
