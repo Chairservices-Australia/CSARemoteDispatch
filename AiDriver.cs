@@ -1,6 +1,7 @@
 using DV.HUD;
 using DV.Simulation.Cars;
 using LocoSim.Definitions;
+using LocoSim.Implementations;
 using System.Collections.Generic;
 using System.Linq;
 using UnityEngine;
@@ -26,10 +27,9 @@ namespace DvMod.RemoteDispatch
         private SimController? sim;
         private BaseControlsOverrider? controls;
 
-        /// Boiler and tender readings, found once per loco by what the port
-        /// carries rather than by name, so this does not depend on how any one
-        /// loco spells its ports.
-        private Ports ports;
+        /// The boiler, when this is a steam loco. Held so the fireman can read
+        /// the water level without hunting for it every second.
+        private Boiler? boiler;
 
         /// The last values written, so both are moved gradually. A regulator
         /// slammed open or a brake slammed on is how a long train pulls itself
@@ -273,10 +273,8 @@ namespace DvMod.RemoteDispatch
             Set(ControlType.Blowdown, 0f);
 
             // The lubricator feeds the cylinders and the motion. Left shut, a
-            // steam loco runs dry and grinds itself apart, so it is opened and
-            // its oil is kept in the same way the tender is.
+            // steam loco runs dry and grinds itself apart.
             Set(ControlType.Lubricator, 1f);
-            Refill(ports.oil, ports.oilMax);
 
             // Cylinder cocks open when standing or barely moving, shut once
             // away. Steam condenses to water in a cold cylinder, and water does
@@ -287,25 +285,22 @@ namespace DvMod.RemoteDispatch
             Set(ControlType.CylCock, speed < CylinderCockSpeed ? 1f : 0f);
 
             // Water into the boiler when it is down, off when it is up. Left on
-            // the whole time it drowns the fire; left off the crown drops.
-            if (ports.boilerWater != null && ports.boilerWaterMax > 0f)
+            // the whole time it drowns the fire; left off the crown drops and
+            // the boiler is wrecked.
+            if (boiler != null)
             {
-                var level = ports.boilerWater.Value / ports.boilerWaterMax;
+                var level = boiler.waterLevelReadOut?.Value ?? 1f;
                 Set(ControlType.Injector, level < 0.7f ? 0.6f : 0f);
             }
 
-            // The tender kept from running dry. Topped up rather than made
-            // bottomless, so anything reading these sees an ordinary loco.
-            Refill(ports.tenderWater, ports.tenderWaterMax);
-            Refill(ports.tenderCoal, ports.tenderCoalMax);
-        }
-
-        private static void Refill(LocoSim.Implementations.Port? port, float capacity)
-        {
-            if (port == null || capacity <= 0f)
-                return;
-            if (port.Value < capacity * 0.25f)
-                port.ExternalValueUpdate(capacity);
+            // Coal, water, oil and sand kept from running out, through the
+            // game's own containers rather than by writing at ports found by
+            // name. The first attempt matched ports by what they carried and
+            // picked an injector flow rate for the boiler level and a refill
+            // inlet for the oil, so the fireman quietly did nothing at all.
+            var resources = sim!.resourceContainerController;
+            if (resources != null && !resources.AreResourcesAbovePercentage(0.25f))
+                resources.RefillAllResourceContainers();
         }
 
         private void Set(ControlType type, float value)
@@ -317,34 +312,6 @@ namespace DvMod.RemoteDispatch
         // ----------------------------------------------------------------
         // Finding the loco and its readings
         // ----------------------------------------------------------------
-
-        private readonly struct Ports
-        {
-            public readonly LocoSim.Implementations.Port? boilerWater;
-            public readonly float boilerWaterMax;
-            public readonly LocoSim.Implementations.Port? tenderWater;
-            public readonly float tenderWaterMax;
-            public readonly LocoSim.Implementations.Port? tenderCoal;
-            public readonly float tenderCoalMax;
-            public readonly LocoSim.Implementations.Port? oil;
-            public readonly float oilMax;
-
-            public Ports(
-                LocoSim.Implementations.Port? boilerWater, float boilerWaterMax,
-                LocoSim.Implementations.Port? tenderWater, float tenderWaterMax,
-                LocoSim.Implementations.Port? tenderCoal, float tenderCoalMax,
-                LocoSim.Implementations.Port? oil, float oilMax)
-            {
-                this.boilerWater = boilerWater;
-                this.boilerWaterMax = boilerWaterMax;
-                this.tenderWater = tenderWater;
-                this.tenderWaterMax = tenderWaterMax;
-                this.tenderCoal = tenderCoal;
-                this.tenderCoalMax = tenderCoalMax;
-                this.oil = oil;
-                this.oilMax = oilMax;
-            }
-        }
 
         /// Find the loco and everything read off it, once. Returns false while
         /// there is nothing to drive, which is not an error: a working is
@@ -372,63 +339,68 @@ namespace DvMod.RemoteDispatch
             if (sim == null || controls == null)
                 return false;
 
-            ports = FindPorts(sim);
+            boiler = FindBoiler(sim);
+            LightUp();
+            var found = loco;
+            Main.DebugLog(() => $"AI driver on {found.ID}: boiler "
+                + (boiler == null ? "not found"
+                    : $"{boiler.pressureReadOut?.Value ?? 0f:0.#} bar, water "
+                        + $"{boiler.waterLevelReadOut?.Value ?? 0f:0.00}")
+                + ", resources "
+                + (sim.resourceContainerController == null ? "not found" : "found"));
             return true;
         }
 
-        /// Boiler and tender readings, found by what each port carries rather
-        /// than by its name. Port IDs are "component.port" and differ between
-        /// locos, so a list of names would work for the game's steamer and
-        /// silently do nothing for anyone else's.
-        private static Ports FindPorts(SimController sim)
+        /// Put the loco into steam, once, as the working takes it over.
+        ///
+        /// A steam loco is spawned cold. Left to the fireman it would sit at
+        /// its platform for the best part of an hour raising pressure from a
+        /// freshly lit fire, which is not a working - it is a stationary object
+        /// that eventually times out. A real one would have been prepared in
+        /// the shed hours before it was due, and this is that preparation: the
+        /// boiler set to its nominal working pressure and water, the fire in,
+        /// and full coal, water and oil aboard.
+        private void LightUp()
         {
-            LocoSim.Implementations.Port? boilerWater = null;
-            LocoSim.Implementations.Port? tenderWater = null;
-            LocoSim.Implementations.Port? tenderCoal = null;
-            LocoSim.Implementations.Port? oil = null;
+            var resources = sim!.resourceContainerController;
+            resources?.RefillAllResourceContainers();
 
-            var all = sim.simFlow?.AllPorts;
-            if (all != null)
+            var firebox = sim.firebox;
+            if (firebox != null)
             {
-                foreach (var port in all)
-                {
-                    if (port == null || port.id == null)
-                        continue;
-                    var id = port.id.ToLowerInvariant();
-                    if (port.valueType == PortValueType.WATER)
-                    {
-                        if (id.Contains("boiler"))
-                            boilerWater = boilerWater ?? port;
-                        else
-                            tenderWater = tenderWater ?? port;
-                    }
-                    else if (port.valueType == PortValueType.COAL && !id.Contains("firebox"))
-                    {
-                        tenderCoal = tenderCoal ?? port;
-                    }
-                    else if (port.valueType == PortValueType.OIL)
-                    {
-                        oil = oil ?? port;
-                    }
-                }
+                if (!firebox.IsFireOn)
+                    firebox.Ignite();
+                // Enough of a fire to hold pressure against the regulator being
+                // opened, rather than one shovelful that burns straight out.
+                for (var i = 0; i < 12 && firebox.NormalizedFireboxContents < 0.7f; i++)
+                    firebox.AddCoal();
             }
 
-            Main.DebugLog(() => "AI driver ports: "
-                + $"boiler water {Describe(boilerWater)}, tender water {Describe(tenderWater)}, "
-                + $"coal {Describe(tenderCoal)}, oil {Describe(oil)}");
-
-            // Capacities come from what the loco was spawned with: these start
-            // full, so the first reading is the full mark. Cheaper and more
-            // portable than hunting for a matching capacity port.
-            return new Ports(
-                boilerWater, boilerWater?.Value ?? 0f,
-                tenderWater, tenderWater?.Value ?? 0f,
-                tenderCoal, tenderCoal?.Value ?? 0f,
-                oil, oil?.Value ?? 0f);
+            // The boiler's own hook for "water and pressure at nominal", which
+            // is what the game uses rather than a figure invented here.
+            boiler?.waterChangeRequestedExtIn?.ExternalValueUpdate(
+                Boiler.BOILER_WATER_AND_PRESSURE_NOMINAL_RANGE_SETUP);
         }
 
-        private static string Describe(LocoSim.Implementations.Port? port) =>
-            port == null ? "none" : $"{port.id}={port.Value:0.#}";
+        /// The boiler this loco runs on, found by type rather than by port name.
+        ///
+        /// Names were the first attempt and were quietly wrong: matching ports
+        /// by what they carried picked the injector's flow rate as the boiler
+        /// water level and a refill inlet as the oil, so every reading was zero
+        /// and the fireman did nothing at all. The boiler is a component of the
+        /// simulation and can simply be asked for.
+        private static Boiler? FindBoiler(SimController sim)
+        {
+            var comps = sim.simFlow?.OrderedSimComps;
+            if (comps == null)
+                return null;
+            foreach (var comp in comps)
+            {
+                if (comp is Boiler found)
+                    return found;
+            }
+            return null;
+        }
 
         /// Let go of the loco, so a working whose cars were taken apart is
         /// looked up afresh rather than driving a car that is no longer there.
@@ -437,6 +409,7 @@ namespace DvMod.RemoteDispatch
             loco = null;
             sim = null;
             controls = null;
+            boiler = null;
         }
     }
 

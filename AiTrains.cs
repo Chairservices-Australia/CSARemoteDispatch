@@ -4,6 +4,7 @@ using DV.ThingTypes;
 using DV.ThingTypes.TransitionHelpers;
 using DV.Utils;
 using HarmonyLib;
+using Newtonsoft.Json.Linq;
 using System.Collections.Generic;
 using System.Linq;
 using UnityEngine;
@@ -643,17 +644,38 @@ namespace DvMod.RemoteDispatch
         /// and come back on load as a stray consist parked across a running
         /// line, once per save, for ever.
         ///
-        /// They are removed before the save is built rather than filtered out of
-        /// it, so what the save records and what the world holds never disagree.
+        /// They are taken out of the save data rather than taken off the map.
+        /// Deleting them here looked tidier - what the save records and what the
+        /// world holds could never disagree - but this is not called only when
+        /// the game is saved to disk. A hosted session builds car data far more
+        /// often than that, and every one of those wiped every working seconds
+        /// after it had set off. A working that is running is not something a
+        /// save is entitled to end.
         [HarmonyPatch(typeof(CarsSaveManager), nameof(CarsSaveManager.GetCarsSaveData))]
         public static class CarsSaveManagerGetCarsSaveDataPatch
         {
-            public static void Prefix()
+            private const string CarsDataKey = "carsData";
+            private const string CarGuidKey = "carGuid";
+
+            public static void Postfix(JObject __result)
             {
-                if (Count == 0)
+                if (__result == null || aiCarGuids.Count == 0)
                     return;
-                Main.DebugLog(() => $"AI trains: clearing {Count} working(s) before save");
-                DespawnAll();
+                if (!(__result[CarsDataKey] is JArray cars))
+                    return;
+
+                var removed = 0;
+                for (var i = cars.Count - 1; i >= 0; i--)
+                {
+                    var guid = cars[i]?[CarGuidKey]?.Value<string>();
+                    if (guid != null && aiCarGuids.Contains(guid))
+                    {
+                        cars.RemoveAt(i);
+                        removed++;
+                    }
+                }
+                if (removed > 0)
+                    Main.DebugLog(() => $"AI trains: kept {removed} car(s) out of the save");
             }
         }
     }
