@@ -24,6 +24,10 @@ namespace DvMod.RemoteDispatch
         public bool aiTrainsEnabled = false;
         public int aiTrainsMax = 3;
 
+        /// Whistle where a driver would: before starting away, on the run in to
+        /// a call, and at intervals out on the road.
+        public bool aiTrainsWhistle = true;
+
         /// Which steam locos may work these trains, as livery IDs separated by
         /// commas. Empty means every steam loco the game has.
         ///
@@ -189,6 +193,8 @@ namespace DvMod.RemoteDispatch
                 + " removed when they finish. They never take a job or a job track. Each one"
                 + " costs about what another driven train costs, in a session as well as here.");
             aiTrainsEnabled = GUILayout.Toggle(aiTrainsEnabled, "Run ambient passenger trains");
+            aiTrainsWhistle = GUILayout.Toggle(aiTrainsWhistle,
+                "Sound the whistle leaving a station and along the road");
 
             GUILayout.BeginHorizontal(GUILayout.ExpandWidth(false));
             GUILayout.Label("How many at once", GUILayout.Width(130f));

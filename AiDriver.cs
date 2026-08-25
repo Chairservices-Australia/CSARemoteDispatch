@@ -55,6 +55,41 @@ namespace DvMod.RemoteDispatch
 
         private float nextFiremanTime;
 
+        // ----------------------------------------------------------------
+        // The whistle
+        // ----------------------------------------------------------------
+
+        /// Lengths of the blasts and the gaps in the code being sounded, on and
+        /// off in turn starting with on, and when it began. Null when quiet.
+        private float[]? whistleCode;
+        private float whistleStartedAt;
+
+        /// So a departure is announced once rather than on every tick that the
+        /// train is still barely moving, and a call is announced once on the run
+        /// in rather than all the way down it.
+        private bool departureSounded;
+        private int approachSoundedForStop = -1;
+        private float nextRunningWhistle;
+
+        private const float Short = 0.45f;
+        private const float Long = 1.4f;
+        private const float Gap = 0.35f;
+
+        /// Two short: about to move off. The code a driver sounds before
+        /// starting away, so anyone on or about the track knows to stand clear.
+        private static readonly float[] MovingOff = { Short, Gap, Short };
+
+        /// One long: approaching a station.
+        private static readonly float[] Approaching = { Long };
+
+        /// Long, long, short, long - the crossing whistle, and the one people
+        /// know. Sounded on the run rather than at surveyed crossings: the game
+        /// keeps no runtime record of where its level crossings are, so there is
+        /// nothing to ask. Spaced out in time so it reads as a train working
+        /// through the country rather than a train with a stuck whistle.
+        private static readonly float[] Crossing =
+            { Long, Gap, Long, Gap, Short, Gap, Long + 0.3f };
+
         public AiDriver(AiTrain train)
         {
             this.train = train;
@@ -108,6 +143,11 @@ namespace DvMod.RemoteDispatch
             var route = string.IsNullOrEmpty(train.routeId)
                 ? null : Routing.GetRoute(train.routeId);
 
+            // Driven on every path through this method, including the ones that
+            // return early. A code started as a train pulled up would otherwise
+            // be left half sounded, with the whistle stuck open.
+            controls!.Horn?.Set(WhistleValue(now));
+
             if (now >= nextFiremanTime)
             {
                 nextFiremanTime = now + 1f;
@@ -141,7 +181,82 @@ namespace DvMod.RemoteDispatch
 
             var speed = Mathf.Abs(loco!.GetForwardSpeed());
             var target = TargetSpeed(route);
+            Whistle(now, route, speed, target);
             Drive(speed, target);
+        }
+
+        /// Sound the whistle where a driver would: before starting away, on the
+        /// run in to a call, and at intervals while out on the road.
+        private void Whistle(float now, TrainRoute route, float speed, float target)
+        {
+            var horn = controls!.Horn;
+            if (horn == null || !Main.settings.aiTrainsWhistle)
+                return;
+
+            if (speed < StoppedSpeed)
+            {
+                // Standing. Announce the departure once the road ahead is
+                // actually clear enough to go, not merely because it is stopped.
+                if (!departureSounded && target > StoppedSpeed)
+                {
+                    departureSounded = true;
+                    nextRunningWhistle = now + RunningWhistleSeconds;
+                    Sound(now, MovingOff);
+                }
+            }
+            else
+            {
+                // Away. The next stand gets its own departure.
+                departureSounded = false;
+
+                var end = Routing.RoadEnd(route);
+                var distance = end == null ? float.MaxValue : Vector3.Distance(
+                    loco!.transform.position - WorldMover.currentMove, end.Value);
+
+                if (distance < ApproachWhistleMeters && approachSoundedForStop != route.stopIndex)
+                {
+                    approachSoundedForStop = route.stopIndex;
+                    Sound(now, Approaching);
+                }
+                else if (now >= nextRunningWhistle && distance > ApproachWhistleMeters)
+                {
+                    nextRunningWhistle = now + RunningWhistleSeconds;
+                    Sound(now, Crossing);
+                }
+            }
+
+            horn.Set(WhistleValue(now));
+        }
+
+        /// How near a call the run-in is announced.
+        private const float ApproachWhistleMeters = 400f;
+
+        /// How often the crossing code is sounded out on the road.
+        private const float RunningWhistleSeconds = 110f;
+
+        private void Sound(float now, float[] code)
+        {
+            if (whistleCode != null)
+                return;   // already sounding; do not talk over it
+            whistleCode = code;
+            whistleStartedAt = now;
+        }
+
+        /// Where the code being sounded has got to: open or shut, and finished.
+        private float WhistleValue(float now)
+        {
+            if (whistleCode == null)
+                return 0f;
+            var elapsed = now - whistleStartedAt;
+            var upTo = 0f;
+            for (var i = 0; i < whistleCode.Length; i++)
+            {
+                upTo += whistleCode[i];
+                if (elapsed < upTo)
+                    return i % 2 == 0 ? 1f : 0f;   // even entries are blasts
+            }
+            whistleCode = null;
+            return 0f;
         }
 
         /// The fastest this should be going just now, in m/s: the lowest of what

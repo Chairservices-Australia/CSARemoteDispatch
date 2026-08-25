@@ -43,6 +43,11 @@ namespace DvMod.RemoteDispatch
         public bool spawnFlipped;
         public bool orientationChecked;
 
+        /// Supervisor passes in a row on which this has held no road. A working
+        /// is only retired once this has run up, because a road is refused all
+        /// the time for reasons that clear on their own.
+        public int roadlessPasses;
+
         public void MarkOrientationChecked() => orientationChecked = true;
 
         public AiTrain(string id, List<TrainCar> cars, List<string> stops)
@@ -592,6 +597,11 @@ namespace DvMod.RemoteDispatch
         private const float SpawnIntervalSeconds = 90f;
         private const float RetrySpawnSeconds = 15f;
 
+        /// Passes with no road before a working is judged finished. At a pass
+        /// every five seconds this is a minute of trying, which is long enough
+        /// to outlast a platform being occupied or a crossing held.
+        private const int RoadlessPassesBeforeRetiring = 12;
+
         private static float nextSpawnTime;
         private static readonly System.Random random = new System.Random();
 
@@ -629,31 +639,47 @@ namespace DvMod.RemoteDispatch
                     continue;
                 }
 
-                if (string.IsNullOrEmpty(train.routeId))
-                {
-                    TryLayRoad(train);
+                // A consist that has not finished coupling up has no trainset
+                // yet, and nothing here can be judged without one. Waiting is
+                // not a reason to take a working off the map.
+                var setId = trainsetId(train);
+                if (setId < 0)
                     continue;
-                }
 
                 // The road this train holds, found by the train rather than by
                 // the ID it was given. Rerouting around an obstruction books a
                 // fresh road under a new ID, so a working that had merely been
-                // sent round the houses looked to have finished and was taken
-                // off the map mid-journey.
+                // sent round the houses looked to have finished.
                 var road = Routing.AllRoutes().FirstOrDefault(candidate =>
-                    candidate.trainsetId == trainsetId(train)
-                    && candidate.status != RouteStatus.Cleared
-                    && candidate.status != RouteStatus.Failed);
-                if (road != null)
+                    candidate.trainsetId == setId && candidate.status != RouteStatus.Cleared);
+
+                if (road != null && road.status != RouteStatus.Failed)
                 {
                     train.routeId = road.id;
+                    train.roadlessPasses = 0;
                     continue;
                 }
 
-                // Routing drops a road from the table once its last call has
-                // been made. That is the working's whole life: it has arrived
-                // where it was going, so it goes.
-                Main.DebugLog(() => $"AI train {train.id} finished its cycle; removing");
+                // No road, or one that would not plan. Either way the thing to
+                // do is ask for another; a road is refused all the time for
+                // reasons that clear on their own - a platform occupied, a
+                // crossing held by somebody else.
+                if (TryLayRoad(train))
+                {
+                    train.roadlessPasses = 0;
+                    continue;
+                }
+
+                // Only a working that has held a road and then had none for
+                // several passes running has actually finished. Deciding that
+                // from a single look was taking trains off the map the moment
+                // anything went briefly wrong.
+                if (string.IsNullOrEmpty(train.routeId))
+                    continue;
+                if (++train.roadlessPasses < RoadlessPassesBeforeRetiring)
+                    continue;
+
+                Main.DebugLog(() => $"AI train {train.id} has finished or is stuck; removing");
                 Despawn(train);
             }
 
@@ -678,7 +704,7 @@ namespace DvMod.RemoteDispatch
         /// Lay the road a working runs. Failure is not fatal: the trainset may
         /// not have finished forming, or the way may be blocked just now, and
         /// the next pass tries again.
-        private static void TryLayRoad(AiTrain train)
+        private static bool TryLayRoad(AiTrain train)
         {
             var trainset = train.Trainset;
             if (trainset == null || train.stops.Count == 0)
@@ -686,7 +712,7 @@ namespace DvMod.RemoteDispatch
                 Main.DebugLog(() => $"AI train {train.id} has no consist to route yet "
                     + $"(trainset {(trainset == null ? "null" : "ok")}, "
                     + $"{train.stops.Count} stop(s))");
-                return;
+                return false;
             }
 
             var route = Routing.SetRoute(trainset, train.stops);
@@ -694,32 +720,33 @@ namespace DvMod.RemoteDispatch
             {
                 Main.DebugLog(() =>
                     $"AI train {train.id} could not be given a road: {route.message}");
-                return;
+                return false;
             }
             route.requestedBy = train.id;
             Routing.PublishRoutes();
             train.routeId = route.id;
             Main.DebugLog(() => $"AI train {train.id} took road {route.id}");
 
-            // Which way up the consist should have been laid is a guess until
-            // there is a road to check it against: the router weighs occupancy
-            // and route costs and can pick the end this did not. A consist that
-            // exists cannot be turned round, so one that came out backwards is
-            // built again the other way. Only ever once - if the second attempt
-            // is also wrong the working runs as it is rather than looping.
+            // Whether the loco actually ended up leading. Reported rather than
+            // corrected: rebuilding the train here deleted it and then failed
+            // to put another back, because the road it had just left was still
+            // occupied by its own cars going away, so a working vanished the
+            // moment it was given a road.
+            //
+            // It should also now be rare. The router asks which way a train
+            // means to go before it picks an end, and until recently it could
+            // not see a steam loco's reverser at all, so it chose freely and
+            // disagreed with the guess made at spawn about half the time.
             if (!train.orientationChecked)
             {
                 train.orientationChecked = true;
                 if (!LocoLeads(train, route))
                 {
-                    Main.DebugLog(() =>
-                        $"AI train {train.id} came out backwards; building it the other way");
-                    var origin = train.originTrackId;
-                    var flip = train.spawnFlipped;
-                    Despawn(train);
-                    Spawn(random, origin, !flip)?.MarkOrientationChecked();
+                    Main.DebugLog(() => $"AI train {train.id} is propelling: the loco is at "
+                        + "the back of the road it was given");
                 }
             }
+            return true;
         }
 
         // ----------------------------------------------------------------
