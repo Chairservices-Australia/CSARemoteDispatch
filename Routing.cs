@@ -175,6 +175,11 @@ namespace DvMod.RemoteDispatch
         /// their lists changed.
         public int sequence;
         public int colorIndex;
+
+        /// Laid for an ambient working rather than by a dispatcher. These run
+        /// themselves and are not there to be amended, so a page keeps them out
+        /// of the roads a dispatcher is actually working.
+        public bool isAi;
     }
 
     /// Route planning and safe junction setting.
@@ -2398,6 +2403,7 @@ namespace DvMod.RemoteDispatch
 
         public static JObject ToJson(TrainRoute route) => new JObject(
             new JProperty("id", route.id),
+            new JProperty("ai", route.isAi),
             new JProperty("trainsetId", route.trainsetId),
             new JProperty("destinationTrack", route.destinationTrackId),
             new JProperty("stops", new JArray(route.stops)),

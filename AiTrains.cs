@@ -1,4 +1,5 @@
 using DV.Logic.Job;
+using DV.Simulation.Cars;
 using DV.ThingTypes;
 using DV.ThingTypes.TransitionHelpers;
 using DV.Utils;
@@ -309,6 +310,7 @@ namespace DvMod.RemoteDispatch
             active[id] = train;
             foreach (var car in cars.Where(car => car != null))
                 aiCarGuids.Add(car.CarGUID);
+            PrepareForService(cars);
 
             Main.DebugLog(() =>
                 $"AI train {id} spawned on {TrackName(track)}: {cars.Count} cars, "
@@ -325,21 +327,63 @@ namespace DvMod.RemoteDispatch
         private static RailTrack? FindSpawnTrack(string stopId, float wantedLength)
         {
             RailTrack? best = null;
-            var bestLength = 0.0;
+            var bestLength = double.MaxValue;
             foreach (var track in RouteDestination.Goals(stopId))
             {
                 if (track == null)
                     continue;
                 var logic = track.LogicTrack();
-                if (logic == null || logic.length < wantedLength || !logic.IsFree())
+                if (logic == null || logic.ID == null || logic.ID.IsGeneric())
                     continue;
-                if (logic.length > bestLength)
+                if (logic.length < wantedLength || !logic.IsFree())
+                    continue;
+                // The shortest road the train fits in, not the longest. A long
+                // component is a running line more often than it is a siding,
+                // and a train wants the road that was meant for it.
+                if (logic.length < bestLength)
                 {
                     best = track;
                     bestLength = logic.length;
                 }
             }
             return best;
+        }
+
+        /// Everything that has to be true before a train will move, done once
+        /// as it is spawned.
+        ///
+        /// A consist arrives the way any spawned consist does: handbrakes
+        /// wherever the spawner felt like putting them, and the reverser
+        /// centred. A centred reverser is not just a train that will not pull -
+        /// it is a train that cannot be given a road at all, because the router
+        /// asks which way it means to go before planning past anything standing
+        /// on the same track.
+        private static void PrepareForService(List<TrainCar> cars)
+        {
+            foreach (var car in cars)
+            {
+                if (car == null)
+                    continue;
+
+                // These are ours to delete, and only ours. Without this the
+                // game's own tidy-up of unused cars can take one mid-journey,
+                // leaving a working that ends without arriving anywhere.
+                car.preventDelete = true;
+
+                var brakes = car.brakeSystem;
+                if (brakes != null && brakes.hasHandbrake)
+                    brakes.SetHandbrakePosition(0f);
+
+                var overrider = car.GetComponent<SimController>()?.controlsOverrider;
+                if (overrider == null)
+                    continue;
+                overrider.Reverser?.Set(1f);            // forward: the loco leads
+                overrider.IndependentBrake?.Set(0f);
+                overrider.Handbrake?.Set(0f);
+                // Held on the train brake until the driver picks it up, so a
+                // train spawned on a grade does not set off on its own.
+                overrider.Brake?.Set(1f);
+            }
         }
 
         /// Which way up to lay the consist so the loco leads, or null when no
@@ -421,6 +465,8 @@ namespace DvMod.RemoteDispatch
                     // The cars went without us: deleted by the game, or taken
                     // apart by a player. Drop the entry rather than keep a
                     // working made of nothing.
+                    Main.DebugLog(() =>
+                        $"AI train {train.id} lost its cars to something else; removing");
                     Despawn(train);
                     continue;
                 }
@@ -466,7 +512,12 @@ namespace DvMod.RemoteDispatch
         {
             var trainset = train.Trainset;
             if (trainset == null || train.stops.Count == 0)
+            {
+                Main.DebugLog(() => $"AI train {train.id} has no consist to route yet "
+                    + $"(trainset {(trainset == null ? "null" : "ok")}, "
+                    + $"{train.stops.Count} stop(s))");
                 return;
+            }
 
             var route = Routing.SetRoute(trainset, train.stops);
             if (route.status == RouteStatus.Failed)
@@ -475,6 +526,9 @@ namespace DvMod.RemoteDispatch
                     $"AI train {train.id} could not be given a road: {route.message}");
                 return;
             }
+            route.isAi = true;
+            route.requestedBy = train.id;
+            Routing.PublishRoutes();
             train.routeId = route.id;
             Main.DebugLog(() => $"AI train {train.id} took road {route.id}");
         }

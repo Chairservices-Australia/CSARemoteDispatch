@@ -83,6 +83,10 @@ namespace DvMod.RemoteDispatch
 
         private const float DwellSeconds = 45f;
 
+        /// Below this, in m/s, the cylinder cocks are held open to drain any
+        /// water that has condensed in the cylinders. About 7 km/h.
+        private const float CylinderCockSpeed = 2f;
+
         // ----------------------------------------------------------------
         // Driving
         // ----------------------------------------------------------------
@@ -266,8 +270,21 @@ namespace DvMod.RemoteDispatch
             Set(ControlType.Damper, 1f);
             Set(ControlType.Blower, 0.2f);
             Set(ControlType.Firedoor, 0f);
-            Set(ControlType.CylCock, 0f);
+            Set(ControlType.Blowdown, 0f);
+
+            // The lubricator feeds the cylinders and the motion. Left shut, a
+            // steam loco runs dry and grinds itself apart, so it is opened and
+            // its oil is kept in the same way the tender is.
             Set(ControlType.Lubricator, 1f);
+            Refill(ports.oil, ports.oilMax);
+
+            // Cylinder cocks open when standing or barely moving, shut once
+            // away. Steam condenses to water in a cold cylinder, and water does
+            // not compress: shut cocks on a loco starting off is how a cylinder
+            // end gets blown out. They have to be shut at speed or the loco
+            // vents its boiler through them and makes no power at all.
+            var speed = Mathf.Abs(loco!.GetForwardSpeed());
+            Set(ControlType.CylCock, speed < CylinderCockSpeed ? 1f : 0f);
 
             // Water into the boiler when it is down, off when it is up. Left on
             // the whole time it drowns the fire; left off the crown drops.
@@ -309,11 +326,14 @@ namespace DvMod.RemoteDispatch
             public readonly float tenderWaterMax;
             public readonly LocoSim.Implementations.Port? tenderCoal;
             public readonly float tenderCoalMax;
+            public readonly LocoSim.Implementations.Port? oil;
+            public readonly float oilMax;
 
             public Ports(
                 LocoSim.Implementations.Port? boilerWater, float boilerWaterMax,
                 LocoSim.Implementations.Port? tenderWater, float tenderWaterMax,
-                LocoSim.Implementations.Port? tenderCoal, float tenderCoalMax)
+                LocoSim.Implementations.Port? tenderCoal, float tenderCoalMax,
+                LocoSim.Implementations.Port? oil, float oilMax)
             {
                 this.boilerWater = boilerWater;
                 this.boilerWaterMax = boilerWaterMax;
@@ -321,6 +341,8 @@ namespace DvMod.RemoteDispatch
                 this.tenderWaterMax = tenderWaterMax;
                 this.tenderCoal = tenderCoal;
                 this.tenderCoalMax = tenderCoalMax;
+                this.oil = oil;
+                this.oilMax = oilMax;
             }
         }
 
@@ -363,6 +385,7 @@ namespace DvMod.RemoteDispatch
             LocoSim.Implementations.Port? boilerWater = null;
             LocoSim.Implementations.Port? tenderWater = null;
             LocoSim.Implementations.Port? tenderCoal = null;
+            LocoSim.Implementations.Port? oil = null;
 
             var all = sim.simFlow?.AllPorts;
             if (all != null)
@@ -383,8 +406,16 @@ namespace DvMod.RemoteDispatch
                     {
                         tenderCoal = tenderCoal ?? port;
                     }
+                    else if (port.valueType == PortValueType.OIL)
+                    {
+                        oil = oil ?? port;
+                    }
                 }
             }
+
+            Main.DebugLog(() => "AI driver ports: "
+                + $"boiler water {Describe(boilerWater)}, tender water {Describe(tenderWater)}, "
+                + $"coal {Describe(tenderCoal)}, oil {Describe(oil)}");
 
             // Capacities come from what the loco was spawned with: these start
             // full, so the first reading is the full mark. Cheaper and more
@@ -392,8 +423,12 @@ namespace DvMod.RemoteDispatch
             return new Ports(
                 boilerWater, boilerWater?.Value ?? 0f,
                 tenderWater, tenderWater?.Value ?? 0f,
-                tenderCoal, tenderCoal?.Value ?? 0f);
+                tenderCoal, tenderCoal?.Value ?? 0f,
+                oil, oil?.Value ?? 0f);
         }
+
+        private static string Describe(LocoSim.Implementations.Port? port) =>
+            port == null ? "none" : $"{port.id}={port.Value:0.#}";
 
         /// Let go of the loco, so a working whose cars were taken apart is
         /// looked up afresh rather than driving a car that is no longer there.

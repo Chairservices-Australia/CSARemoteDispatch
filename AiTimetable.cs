@@ -173,7 +173,16 @@ namespace DvMod.RemoteDispatch
             if (all.Count < 2)
                 return null;
 
-            var origin = all[random.Next(all.Count)];
+            // A working is only ever started at a real station road. Passenger
+            // Jobs' rural platforms are sections of open main line: putting a
+            // train on one means putting it on a running line, among whatever
+            // else is using it, which is both wrong to look at and the reason
+            // the router then refuses to plan past the cars sharing the track.
+            // They stay perfectly good as calls along the way.
+            var startCandidates = all.Where(CanStartHere).ToList();
+            if (startCandidates.Count == 0)
+                return null;
+            var origin = startCandidates[random.Next(startCandidates.Count)];
             var startId = PickRoad(origin, preferSiding: true, random);
             if (string.IsNullOrEmpty(startId))
                 return null;
@@ -223,7 +232,15 @@ namespace DvMod.RemoteDispatch
 
             // A working finishes clear of the platforms where it can, so the
             // last thing it does is not to stand in a job's way until it is
-            // deleted.
+            // deleted. It finishes at a real station road for the same reason
+            // it starts at one: it stands there until it is taken away.
+            if (!CanStartHere(final))
+            {
+                var settled = others.Where(CanStartHere).ToList();
+                if (settled.Count == 0)
+                    return null;
+                final = settled[random.Next(settled.Count)];
+            }
             var endId = PickRoad(final, preferSiding: true, random);
             if (string.IsNullOrEmpty(endId))
                 return null;
@@ -283,6 +300,34 @@ namespace DvMod.RemoteDispatch
                 return "";
             return clear[random.Next(clear.Count)];
         }
+
+        /// Whether a working may be stood at this station rather than merely
+        /// call there: it needs a road of its own, not a stretch of main line.
+        ///
+        /// A regional platform has no track ID of its own, and the rail behind
+        /// it is a main-line component that can run for kilometres and carry
+        /// anything. Length is the test that catches the same thing at an
+        /// ordinary yard whose ID happens to sit on a very long component.
+        private static bool CanStartHere(PassengerStation station)
+        {
+            foreach (var stopId in station.sidings.Concat(station.platforms))
+            {
+                if (RouteDestination.IsRegional(stopId))
+                    continue;
+                foreach (var track in RouteDestination.Goals(stopId))
+                {
+                    var logic = track == null ? null : track.LogicTrack();
+                    if (logic == null || logic.ID == null || logic.ID.IsGeneric())
+                        continue;
+                    if (logic.length <= MaxStationRoadMeters)
+                        return true;
+                }
+            }
+            return false;
+        }
+
+        /// Longer than this and it is a running line, not a station road.
+        private const double MaxStationRoadMeters = 900.0;
 
         /// Nothing standing on any of the rails this stop names. A regional
         /// platform is a section of main line, so it is judged by the tracks the

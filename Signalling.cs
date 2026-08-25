@@ -395,8 +395,14 @@ namespace DvMod.RemoteDispatch
             {
                 if (car == null)
                     continue;
-                var controller = car.GetComponent<DV.RemoteControls.RemoteControllerModule>();
-                var reverser = controller?.controlsOverrider?.Reverser;
+                // Every locomotive's controls, not just the ones that can be
+                // driven by remote. Reading the remote module meant a steam
+                // loco - which has none - never reported a reverser at all, so
+                // a steam train standing among detached cars could not be given
+                // a road however its reverser was set. The remote module drives
+                // this same overrider, so nothing is lost by asking it directly.
+                var reverser = car.GetComponent<DV.Simulation.Cars.SimController>()
+                    ?.controlsOverrider?.Reverser;
                 if (reverser == null)
                     continue;
 
