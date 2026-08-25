@@ -62,12 +62,16 @@ namespace DvMod.RemoteDispatch
     /// them to every client the same way it carries anyone else's train.
     public static class AiTrains
     {
-        /// Coaches per working. Short consists are deliberate: both the network
-        /// cost of a moving trainset and its physics cost scale per car, and a
-        /// moving trainset is sent to every client on every network tick where
-        /// a parked one is skipped entirely.
-        private const int MinCoaches = 2;
-        private const int MaxCoaches = 5;
+        /// Coaches per working.
+        ///
+        /// Worth knowing what a long rake costs: both the network cost of a
+        /// moving trainset and its physics cost scale per car, and a moving
+        /// trainset is sent to every client on every network tick where a
+        /// parked one is skipped entirely. A ten-coach working is roughly twice
+        /// the traffic of a five-coach one, so the count of workings running at
+        /// once is the dial to turn if a session starts to feel it.
+        private const int MinCoaches = 4;
+        private const int MaxCoaches = 10;
 
         /// Clearance wanted beyond the length of the consist itself, so a
         /// working is never spawned into a track it only just fits.
@@ -236,22 +240,49 @@ namespace DvMod.RemoteDispatch
 
         /// A random working: one steam loco group and a rake of coaches all of
         /// one livery, the way a real set is kept together.
-        private static List<TrainCarLivery>? ComposeConsist(System.Random random)
+        /// The motive power and the coach a working will be made of, before it
+        /// is known how many of that coach will fit.
+        private readonly struct ConsistPlan
+        {
+            public readonly LocoGroup group;
+            public readonly TrainCarLivery coach;
+            public readonly int wantedCoaches;
+
+            public ConsistPlan(LocoGroup group, TrainCarLivery coach, int wantedCoaches)
+            {
+                this.group = group;
+                this.coach = coach;
+                this.wantedCoaches = wantedCoaches;
+            }
+        }
+
+        private static ConsistPlan? PlanConsist(System.Random random)
         {
             var groups = LocoGroups;
             if (groups.Count == 0)
                 return null;
-
-            var group = groups[random.Next(groups.Count)];
-            var coaches0 = CoachLiveries;
-            if (coaches0.Count == 0)
+            var available = CoachLiveries;
+            if (available.Count == 0)
                 return null;
-            var coachLivery = coaches0[random.Next(coaches0.Count)];
 
-            var consist = new List<TrainCarLivery>(group.liveries);
-            var coaches = random.Next(MinCoaches, MaxCoaches + 1);
+            return new ConsistPlan(
+                groups[random.Next(groups.Count)],
+                available[random.Next(available.Count)],
+                random.Next(MinCoaches, MaxCoaches + 1));
+        }
+
+        /// A rake of the wanted length, or the longest that will stand in the
+        /// road it is to start from.
+        ///
+        /// Sized to the road rather than fixed, because a ten-coach working is
+        /// longer than a good many station roads. Insisting on the full length
+        /// would mean most attempts finding nowhere to go and the map staying
+        /// empty; a shorter train at that platform is what a railway would do.
+        private static List<TrainCarLivery> BuildConsist(ConsistPlan plan, int coaches)
+        {
+            var consist = new List<TrainCarLivery>(plan.group.liveries);
             for (var i = 0; i < coaches; i++)
-                consist.Add(coachLivery);
+                consist.Add(plan.coach);
             return consist;
         }
 
@@ -270,19 +301,32 @@ namespace DvMod.RemoteDispatch
             if (carSpawner == null)
                 return null;
 
-            var consist = ComposeConsist(random);
-            if (consist == null || consist.Count == 0)
+            var plan = PlanConsist(random);
+            if (plan == null)
                 return null;
 
             var itinerary = AiTimetable.Compose(random);
             if (itinerary == null)
                 return null;
 
-            var wanted = carSpawner.GetTotalCarLiveriesLength(consist, includeSeparationBetweenCars: true)
-                + SpawnMarginMeters;
-            var track = FindSpawnTrack(itinerary.originTrackId, wanted);
+            // The shortest acceptable train decides whether there is anywhere to
+            // start at all; the road then decides how much longer than that it
+            // may be.
+            var shortest = BuildConsist(plan.Value, MinCoaches);
+            var shortestLength = carSpawner.GetTotalCarLiveriesLength(
+                shortest, includeSeparationBetweenCars: true) + SpawnMarginMeters;
+            var track = FindSpawnTrack(itinerary.originTrackId, shortestLength);
             if (track == null)
                 return null;
+
+            var roadLength = track.LogicTrack()?.length ?? 0.0;
+            var coachLength = carSpawner.GetTotalCarLiveriesLength(
+                new List<TrainCarLivery> { plan.Value.coach }, includeSeparationBetweenCars: true);
+            var spare = coachLength <= 0f ? 0 : (int)((roadLength - shortestLength) / coachLength);
+            var coaches = Mathf.Clamp(
+                Mathf.Min(plan.Value.wantedCoaches, MinCoaches + Mathf.Max(0, spare)),
+                MinCoaches, MaxCoaches);
+            var consist = BuildConsist(plan.Value, coaches);
 
             var flip = LocoLeadingFlip(track, itinerary.stops[0]);
             if (flip == null)

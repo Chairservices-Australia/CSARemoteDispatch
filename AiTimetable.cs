@@ -18,11 +18,14 @@ namespace DvMod.RemoteDispatch
         private const string LoadingPassenger = "LP";
         private const string StoragePassenger = "SP";
 
-        /// Calls in one working, counting where it starts and where it
-        /// finishes. Kept short: every stop is another leg to plan, and a road
-        /// that calls everywhere spends its life stopping.
-        private const int MinCalls = 2;
-        private const int MaxCalls = 4;
+        /// Calls in one working, not counting where it starts.
+        ///
+        /// At least three, so a working is a journey rather than a hop between
+        /// two stations that then ends. Not many more: every call is another
+        /// leg to plan and another stand, and a road that calls everywhere
+        /// spends its life stopping.
+        private const int MinCalls = 3;
+        private const int MaxCalls = 5;
 
         /// Somewhere a passenger working can call.
         public sealed class PassengerStation
@@ -225,6 +228,32 @@ namespace DvMod.RemoteDispatch
                     itinerary.yardIds.Add(station.yardId);
                     intermediates--;
                 }
+
+                // Nothing suitable lay between - a working starting at the end
+                // of a branch has nowhere on the way to its destination - so
+                // the shortfall is made up from anywhere else. A call that is
+                // slightly out of the way still beats running light between two
+                // stations and stopping.
+                if (intermediates > 0)
+                {
+                    var elsewhere = others
+                        .Where(station => station != final)
+                        .Where(station => !itinerary.yardIds.Contains(station.yardId))
+                        .ToList();
+                    while (intermediates > 0 && elsewhere.Count > 0)
+                    {
+                        var index = random.Next(elsewhere.Count);
+                        var station = elsewhere[index];
+                        elsewhere.RemoveAt(index);
+                        var road = PickRoad(station, preferSiding: false, random);
+                        if (string.IsNullOrEmpty(road))
+                            continue;
+                        itinerary.stops.Add(road);
+                        itinerary.yardIds.Add(station.yardId);
+                        intermediates--;
+                    }
+                }
+
                 // Chosen at random from what lay between, so put them back in
                 // the order they are actually passed.
                 Reorder(itinerary, origin.position);
@@ -247,8 +276,16 @@ namespace DvMod.RemoteDispatch
             itinerary.stops.Add(endId);
             itinerary.yardIds.Add(final.yardId);
 
-            if (itinerary.stops.Count == 0)
+            // Short of the minimum means the railway could not offer enough
+            // clear platforms just now. Refused rather than run as a two-stop
+            // hop: the next attempt is only seconds away, and by then a
+            // platform somewhere will have cleared.
+            if (itinerary.stops.Count < MinCalls)
+            {
+                Main.DebugLog(() => $"AI timetable: only {itinerary.stops.Count} clear call(s)"
+                    + $" from {origin.yardId}; wanted {MinCalls}");
                 return null;
+            }
             return itinerary;
         }
 
