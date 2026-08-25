@@ -2093,30 +2093,15 @@ namespace DvMod.RemoteDispatch
             // train sits at any angle to the stretch under the front. Reading
             // the whole train's motion against the rear's stretch called an
             // ordinary run wrong-way and re-laid the road out from under it.
-            if (route.pathSteps.Count < 2)
+            var along = RoadHeading(route);
+            if (along == null)
                 return;
-            var index = Mathf.Clamp(
-                Mathf.Max(route.frontIndex, route.progressIndex),
-                0, route.pathSteps.Count - 2);
-            if (route.pathTracks[index] == null || route.pathSteps[index].track == null)
-                return;
-
-            // The chord of that component in the direction the road is travelled:
-            // from where the train came onto it to where it leaves. A line
-            // between two track centres was the wrong measure - on a curve it
-            // can sit at any angle to the rails the train is actually on.
-            var alongRoute = TrackGraph.EndPosition(route.pathSteps[index])
-                - (index > 0
-                    ? TrackGraph.EndPosition(route.pathSteps[index - 1])
-                    : CentreOf(route.pathTracks[index]));
-            alongRoute.y = 0;
-            if (alongRoute.sqrMagnitude < 0.01f)
-                return;
+            var alongRoute = along.Value;
 
             // Clearly opposed, not merely off square. Square to the road is what
             // a train rounding a curve reads as, and a threshold of exactly
             // ninety degrees made that enough to re-lay it.
-            if (Vector3.Dot(alongRoute.normalized, heading) > -OpposedDot)
+            if (Vector3.Dot(alongRoute, heading) > -OpposedDot)
             {
                 route.wrongWaySince = 0f;
                 return;
@@ -2147,6 +2132,47 @@ namespace DvMod.RemoteDispatch
         /// running against its road: about a hundred and five degrees. Anything
         /// tighter reads a curve as a reversal.
         public const float OpposedDot = 0.25f;
+
+        /// Which way the booked road runs where the front of the train is, flat
+        /// and normalised, or null when there is not enough road to tell.
+        ///
+        /// Taken at the leading end, not the back. Progress is measured at the
+        /// rearmost vehicle, and on a long consist - or anywhere the line curves
+        /// hard, which on this map is most of it - the stretch of road under the
+        /// back of the train sits at any angle to the stretch under the front.
+        ///
+        /// The measure is the chord of that component in the direction the road
+        /// is travelled: from where the train came onto it to where it leaves. A
+        /// line between two track centres was the wrong measure - on a curve it
+        /// can sit at any angle to the rails the train is actually on.
+        public static Vector3? RoadHeading(TrainRoute route)
+        {
+            if (route == null || route.pathSteps.Count < 2 || route.pathTracks.Count < 2)
+                return null;
+            var index = Mathf.Clamp(
+                Mathf.Max(route.frontIndex, route.progressIndex),
+                0, route.pathSteps.Count - 2);
+            if (index >= route.pathTracks.Count
+                || route.pathTracks[index] == null || route.pathSteps[index].track == null)
+                return null;
+
+            var alongRoute = TrackGraph.EndPosition(route.pathSteps[index])
+                - (index > 0
+                    ? TrackGraph.EndPosition(route.pathSteps[index - 1])
+                    : CentreOf(route.pathTracks[index]));
+            alongRoute.y = 0;
+            if (alongRoute.sqrMagnitude < 0.01f)
+                return null;
+            return alongRoute.normalized;
+        }
+
+        /// Where the road in hand finishes, for judging the run in to a stop.
+        public static Vector3? RoadEnd(TrainRoute route)
+        {
+            if (route == null || route.pathSteps.Count == 0)
+                return null;
+            return TrackGraph.EndPosition(route.pathSteps[route.pathSteps.Count - 1]);
+        }
 
         private static Vector3 CentreOf(RailTrack track)
         {

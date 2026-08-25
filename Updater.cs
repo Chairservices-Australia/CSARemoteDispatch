@@ -23,6 +23,7 @@ namespace DvMod.RemoteDispatch
             StartCoroutine(Routing.RetryPendingCoroutine());
             StartCoroutine(SpeedSigns.DiscoveryCoroutine());
             StartCoroutine(AiTrainsCoro());
+            StartCoroutine(AiDriversCoro());
             SceneManager.sceneLoaded += OnSceneLoaded;
             SceneManager.sceneUnloaded += OnSceneUnloaded;
             for (var i = 0; i < SceneManager.sceneCount; i++)
@@ -116,6 +117,22 @@ namespace DvMod.RemoteDispatch
             {
                 yield return wait;
                 AiTrains.Supervise();
+            }
+        }
+
+        /// The regulator and brake on every ambient working.
+        ///
+        /// Four times a second. Faster buys nothing - a train takes hundreds of
+        /// metres to answer a control - and the signal reading this does per
+        /// train is a walk along the road ahead, which is the one genuinely
+        /// expensive thing these cost.
+        private IEnumerator AiDriversCoro()
+        {
+            var wait = WaitFor.Seconds(0.25f);
+            while (true)
+            {
+                yield return wait;
+                AiDrivers.Tick();
             }
         }
 

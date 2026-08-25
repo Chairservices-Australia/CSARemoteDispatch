@@ -147,14 +147,10 @@ namespace DvMod.RemoteDispatch
 
             foreach (var loco in steamLocos)
             {
-                var tender = TenderFor(loco, model);
-                var liveries = new List<TrainCarLivery> { loco };
-                if (tender != null)
-                    liveries.Add(tender);
+                var liveries = ConsistFor(loco, model);
                 groups.Add(new LocoGroup(loco.id, liveries));
-                Main.DebugLog(() => tender == null
-                    ? $"AI trains: steam loco '{loco.id}' (no tender)"
-                    : $"AI trains: steam loco '{loco.id}' + tender '{tender.id}'");
+                Main.DebugLog(() => $"AI trains: steam loco group '{loco.id}' = "
+                    + string.Join(" + ", liveries.Select(item => item.id).ToArray()));
             }
 
             if (groups.Count == 0)
@@ -162,31 +158,80 @@ namespace DvMod.RemoteDispatch
             return groups;
         }
 
-        /// The tender that belongs to a steam loco, where it needs one.
+        /// A steam loco and whatever runs coupled to it, in order.
         ///
-        /// The game's heavy steamer is the one case that can be answered
-        /// exactly, from the enum. For anything else the pairing is not
-        /// recorded anywhere this mod can read, so the loco is treated as
-        /// self-contained and the tender - if it wants one - is named in
-        /// settings against the loco's livery ID.
-        private static TrainCarLivery? TenderFor(TrainCarLivery loco, DVObjectModel model)
+        /// The game's heavy steamer is answered exactly, from the enum. A loco
+        /// from Custom Car Loader is asked of CCL itself, which records the set
+        /// a car belongs to - that is how the FEF-3 arrives with its tender
+        /// without this mod knowing anything about that pack. Settings are the
+        /// last resort, for a loco neither route can answer for.
+        private static List<TrainCarLivery> ConsistFor(TrainCarLivery loco, DVObjectModel model)
         {
             if (loco.v1 == TrainCarType.LocoSteamHeavy)
-                return TrainCarType.Tender.ToV2();
+            {
+                var vanillaTender = TrainCarType.Tender.ToV2();
+                return vanillaTender == null
+                    ? new List<TrainCarLivery> { loco }
+                    : new List<TrainCarLivery> { loco, vanillaTender };
+            }
+
+            var trainset = CustomCars.TrainsetFor(loco);
+            if (trainset != null && trainset.Count > 1)
+            {
+                // CCL records the set, not the order it is driven in. The loco
+                // leads: everything else in the set follows it.
+                var ordered = new List<TrainCarLivery> { loco };
+                ordered.AddRange(trainset.Where(item => item != null && item != loco));
+                return ordered;
+            }
 
             var configured = Main.settings.TenderLiveryIdFor(loco.id);
-            if (string.IsNullOrEmpty(configured))
-                return null;
-            return model.TryGetLivery(configured, out var tender) ? tender : null;
+            if (!string.IsNullOrEmpty(configured) && model.TryGetLivery(configured, out var tender))
+                return new List<TrainCarLivery> { loco, tender };
+
+            return new List<TrainCarLivery> { loco };
         }
 
-        /// The coaches available to make a working up from.
-        private static readonly TrainCarType[] CoachTypes =
+        private static List<TrainCarLivery>? coachLiveries;
+
+        /// The coaches a working can be made up of.
+        ///
+        /// Asked of Passenger Jobs where it is installed, because it already
+        /// knows what counts as a passenger car - its own list is what its jobs
+        /// are built from, and it includes any coaches another mod has added.
+        /// Falling back to the three the game ships keeps this working alone.
+        private static List<TrainCarLivery> CoachLiveries
         {
-            TrainCarType.PassengerRed,
-            TrainCarType.PassengerGreen,
-            TrainCarType.PassengerBlue,
-        };
+            get
+            {
+                if (coachLiveries != null)
+                    return coachLiveries;
+
+                var fromMod = PassengerCars.All()
+                    .Where(livery => livery != null && livery.prefab != null)
+                    .Where(livery => !CarTypes.IsAnyLocoSlugTender(livery))
+                    .ToList();
+                if (fromMod.Count > 0)
+                {
+                    Main.DebugLog(() => "AI trains: coaches from Passenger Jobs: "
+                        + string.Join(", ", fromMod.Select(item => item.id).ToArray()));
+                    return coachLiveries = fromMod;
+                }
+
+                var vanilla = new[]
+                    {
+                        TrainCarType.PassengerRed,
+                        TrainCarType.PassengerGreen,
+                        TrainCarType.PassengerBlue,
+                    }
+                    .Select(type => type.ToV2())
+                    .Where(livery => livery != null)
+                    .ToList();
+                Main.DebugLog(() => "AI trains: coaches from the base game: "
+                    + string.Join(", ", vanilla.Select(item => item.id).ToArray()));
+                return coachLiveries = vanilla;
+            }
+        }
 
         /// A random working: one steam loco group and a rake of coaches all of
         /// one livery, the way a real set is kept together.
@@ -197,9 +242,10 @@ namespace DvMod.RemoteDispatch
                 return null;
 
             var group = groups[random.Next(groups.Count)];
-            var coachLivery = CoachTypes[random.Next(CoachTypes.Length)].ToV2();
-            if (coachLivery == null)
+            var coaches0 = CoachLiveries;
+            if (coaches0.Count == 0)
                 return null;
+            var coachLivery = coaches0[random.Next(coaches0.Count)];
 
             var consist = new List<TrainCarLivery>(group.liveries);
             var coaches = random.Next(MinCoaches, MaxCoaches + 1);
@@ -237,6 +283,10 @@ namespace DvMod.RemoteDispatch
             if (track == null)
                 return null;
 
+            var flip = LocoLeadingFlip(track, itinerary.stops[0]);
+            if (flip == null)
+                return null;   // no road out of here to the first call
+
             // playerSpawnedCars: true is not cosmetic. A loco spawned any other
             // way registers a debt tracker with LocoDebtController, and the
             // player is then billed for the fuel and damage of a train they
@@ -248,7 +298,7 @@ namespace DvMod.RemoteDispatch
                 preventAutoCoupleOnLastCars: true,
                 applyHandbrakeOnLastCars: false,
                 startSpan: 0.0,
-                flipTrainConsist: random.Next(2) == 0,
+                flipTrainConsist: flip.Value,
                 playerSpawnedCars: true);
 
             if (cars == null || cars.Count == 0)
@@ -290,6 +340,39 @@ namespace DvMod.RemoteDispatch
                 }
             }
             return best;
+        }
+
+        /// Which way up to lay the consist so the loco leads, or null when no
+        /// road runs from this track to the first call.
+        ///
+        /// The spawner lays a consist along the track from its "in" end
+        /// upwards, and reverses the list first unless it is told to flip - so
+        /// flipping puts the first livery, which is the loco, at the in end.
+        /// Whether that is the leading end depends on which way the train
+        /// leaves: a path step entered via the in end is one that leaves by the
+        /// out end, so the loco belongs at the out end and the list is not
+        /// flipped.
+        ///
+        /// Worked out before the cars exist rather than after. A consist that
+        /// has been spawned cannot be turned round, so getting this wrong would
+        /// mean deleting a train and building it again.
+        private static bool? LocoLeadingFlip(RailTrack origin, string firstStopId)
+        {
+            var goals = RouteDestination.Goals(firstStopId);
+            if (goals.Count == 0)
+                return null;
+
+            var viaIn = TrackGraph.FindPath(new TrackGraph.Step(origin, true), goals);
+            var viaOut = TrackGraph.FindPath(new TrackGraph.Step(origin, false), goals);
+            if (viaIn == null && viaOut == null)
+                return null;
+            if (viaIn == null)
+                return true;    // leaves by the in end: loco at the in end
+            if (viaOut == null)
+                return false;   // leaves by the out end: loco at the out end
+            // Both ends reach it, which a loop or a double-ended yard allows.
+            // Take the shorter road, the way the router will.
+            return viaIn.Count <= viaOut.Count ? false : true;
         }
 
         private static string TrackName(RailTrack track)
@@ -448,7 +531,9 @@ namespace DvMod.RemoteDispatch
             locoGroups = null;
             nextId = 1;
             nextSpawnTime = 0f;
+            coachLiveries = null;
             AiTimetable.Reset();
+            AiDrivers.Reset();
         }
 
         // ----------------------------------------------------------------
