@@ -291,6 +291,31 @@ body {
   color: var(--rd-text);
 }
 
+.aiTrainsControl {
+  background: var(--rd-panel);
+  color: var(--rd-text);
+  padding: 5px 9px;
+}
+
+.aiTrainsControl label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 24px;
+  font-weight: 600;
+}
+
+.aiTrainsControl input {
+  margin: 0;
+  accent-color: var(--rd-accent);
+}
+
+.aiTrainsControlStatus {
+  max-width: 180px;
+  color: var(--rd-text-muted);
+  font-size: 11px;
+}
+
 /* Panels ----------------------------------------------------------- */
 .leaflet-sidebar {
   color: var(--rd-text);

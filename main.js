@@ -169,6 +169,55 @@ const FollowControl = L.Control.extend({
 
 map.addControl(new FollowControl());
 
+const AiTrainsControl = L.Control.extend({
+  options: { position: 'topright' },
+  onAdd: function () {
+    const container = L.DomUtil.create('div', 'leaflet-bar aiTrainsControl');
+    const label = L.DomUtil.create('label', '', container);
+    this.toggle = L.DomUtil.create('input', '', label);
+    this.toggle.type = 'checkbox';
+    this.toggle.setAttribute('aria-describedby', 'aiTrainsControlStatus');
+    label.appendChild(document.createTextNode('AI trains'));
+    this.status = L.DomUtil.create('div', 'aiTrainsControlStatus', container);
+    this.status.id = 'aiTrainsControlStatus';
+    this.status.setAttribute('role', 'status');
+    L.DomEvent.disableClickPropagation(container);
+    L.DomEvent.disableScrollPropagation(container);
+    this.toggle.addEventListener('change', () => this.setEnabled(this.toggle.checked));
+    this.render();
+    return container;
+  },
+  setState: function (state) {
+    this.state = state;
+    this.render();
+  },
+  render: function () {
+    this.toggle.checked = this.state?.enabled ?? false;
+    this.toggle.disabled = this.pending || !this.state?.canToggle;
+    this.status.textContent = this.error ?? (this.pending ? 'Updating…'
+      : !this.state ? 'Connecting…'
+      : !this.state.available ? 'Host map only'
+      : !this.state.canToggle ? 'Junction permission required'
+      : '');
+    this.status.hidden = this.status.textContent === '';
+  },
+  setEnabled: async function (enabled) {
+    this.pending = true;
+    this.error = null;
+    this.render();
+    try {
+      await fetchJson(new URL(`/aiTrain/enabled?value=${enabled}`, location), { method: 'POST' });
+    } catch (error) {
+      this.error = error.message;
+    } finally {
+      this.pending = false;
+      this.render();
+    }
+  },
+});
+
+const aiTrainsControl = new AiTrainsControl().addTo(map);
+
 /////////////////////
 // settings
 
@@ -2137,6 +2186,9 @@ function updateOnce() {
         break;
       case 'routes':
         renderRoutes(data);
+        break;
+      case 'aiTrains':
+        aiTrainsControl.setState(data);
         break;
       default:
         const segments = tag.split('-');

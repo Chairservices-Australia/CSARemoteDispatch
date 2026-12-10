@@ -190,7 +190,7 @@ namespace DvMod.RemoteDispatch
             GUILayout.Label("Steam-hauled passenger workings that run between stations and are"
                 + " removed when they finish. They never take a job or a job track. Each one"
                 + " costs about what another driven train costs, in a session as well as here.");
-            aiTrainsEnabled = GUILayout.Toggle(aiTrainsEnabled, "Run ambient passenger trains");
+            AiTrains.SetEnabled(GUILayout.Toggle(aiTrainsEnabled, "Run ambient passenger trains"));
             aiTrainsWhistle = GUILayout.Toggle(aiTrainsWhistle,
                 "Sound the whistle leaving a station and along the road");
 
@@ -338,16 +338,19 @@ namespace DvMod.RemoteDispatch
         public void Draw()
         {
             var connectedUsers = Sessions.GetUsersWithActiveSessions();
+            bool junctionPermissionsChanged;
             lock (SyncRoot)
             {
                 GUILayout.Label("Dispatcher permissions:");
                 GUILayout.BeginHorizontal("box", GUILayout.ExpandWidth(false));
                 DrawNamesColumn();
                 DrawColumn("Connected", p => GUILayout.Toggle(connectedUsers.Contains(p.name), ""));
-                DrawJunctionsColumn();
+                junctionPermissionsChanged = DrawJunctionsColumn();
                 DrawLocoControlColumn();
                 GUILayout.EndHorizontal();
             }
+            if (junctionPermissionsChanged)
+                Sessions.AddTag(AiTrains.ControlTag);
         }
 
         private void DrawColumn(string label, Action<PlayerPermissions> action)
@@ -364,9 +367,16 @@ namespace DvMod.RemoteDispatch
             DrawColumn("Name", p => GUILayout.Label(p.name));
         }
 
-        private void DrawJunctionsColumn()
+        private bool DrawJunctionsColumn()
         {
-            DrawColumn("Junctions", p => p.canToggleJunctions = GUILayout.Toggle(p.canToggleJunctions, ""));
+            var changed = false;
+            DrawColumn("Junctions", p =>
+            {
+                var allowed = GUILayout.Toggle(p.canToggleJunctions, "");
+                changed |= allowed != p.canToggleJunctions;
+                p.canToggleJunctions = allowed;
+            });
+            return changed;
         }
 
         private void DrawLocoControlColumn()

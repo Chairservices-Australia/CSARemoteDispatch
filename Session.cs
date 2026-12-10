@@ -14,7 +14,8 @@ namespace DvMod.RemoteDispatch
         private static readonly object allSessionsLock = new object();
         private static readonly Dictionary<(string username, string id), Session> allSessions =
             new Dictionary<(string, string), Session>();
-        private static readonly HashSet<string> AllTags = new HashSet<string>() { "cars", "jobs", "junctions", "player", "routes" };
+        private static readonly HashSet<string> AllTags = new HashSet<string>()
+            { "cars", "jobs", "junctions", "player", "routes", AiTrains.ControlTag };
 
         public static event Action<string>? OnSessionStarted;
         public static event Action<string>? OnSessionEnded;
@@ -116,7 +117,7 @@ namespace DvMod.RemoteDispatch
             };
         }
 
-        private static JToken? GetUpdateForTag(string tag)
+        private static JToken? GetUpdateForTag(string tag, string username)
         {
             return tag switch
             {
@@ -125,6 +126,7 @@ namespace DvMod.RemoteDispatch
                 "junctions" => new JArray(Junctions.GetAllJunctionStates()),
                 "player" => PlayerData.GetPlayerData(),
                 "routes" => Routing.AllRoutesToken(),
+                AiTrains.ControlTag => AiTrains.ControlState(username),
                 _ when tag.Contains('-') => GetUpdateForSplitTag(tag),
                 _ => throw new NotImplementedException($"Unexpected update tag {tag}"),
             };
@@ -138,7 +140,7 @@ namespace DvMod.RemoteDispatch
             // from the HTTP worker thread. Nested data helpers are safe because
             // RunOnMainThread executes inline when already on that thread.
             var snapshot = await Updater.RunOnMainThread(() =>
-                tags.ToDictionary(tag => tag, tag => GetUpdateForTag(tag)))
+                tags.ToDictionary(tag => tag, tag => GetUpdateForTag(tag, username)))
                 .ConfigureAwait(false);
             // JSON encoding can be sizeable on the initial cars/jobs update and
             // does not touch Unity. Keep that work on the HTTP worker thread.

@@ -152,11 +152,42 @@ namespace DvMod.RemoteDispatch
             return result;
         }
 
-        /// True when ambient workings should exist at all: turned on, world
-        /// loaded, and this instance is the one that owns the world.
-        public static bool Enabled =>
-            Main.settings.aiTrainsEnabled && WorldStreamingInit.IsLoaded
+        /// Ambient trains require a loaded world owned by this instance.
+        public static bool CanRunInWorld =>
+            WorldStreamingInit.IsLoaded
             && !UnloadWatcher.isUnloading && !UnloadWatcher.isQuitting && RouteNetwork.IsAuthority;
+
+        public static bool Enabled => Main.settings.aiTrainsEnabled && CanRunInWorld;
+
+        internal const string ControlTag = "aiTrains";
+
+        internal static JObject ControlState(string username)
+        {
+            var available = CanRunInWorld;
+            return new JObject(
+                new JProperty("enabled", available && Main.settings.aiTrainsEnabled),
+                new JProperty("available", available),
+                new JProperty("canToggle", available && Main.settings.permissions.HasJunctionPermission(username)));
+        }
+
+        internal static bool SetEnabled(bool enabled)
+        {
+            if (Main.settings.aiTrainsEnabled == enabled)
+                return false;
+            Main.settings.aiTrainsEnabled = enabled;
+            nextSpawnTime = 0f;
+            Sessions.AddTag(ControlTag);
+            if (!enabled)
+            {
+                pendingRebuild = null;
+                if (Count > 0 && CanRunInWorld)
+                {
+                    DespawnAll();
+                    Routing.PublishRoutes();
+                }
+            }
+            return true;
+        }
 
         public static int Capacity => Mathf.Clamp(Main.settings.aiTrainsMax, 1, 8);
 
@@ -792,6 +823,7 @@ namespace DvMod.RemoteDispatch
         private const int RebuildAttempts = 4;
 
         private static float nextSpawnTime;
+        private static bool? lastCanRun;
         private static readonly System.Random random = new System.Random();
 
         /// One pass over the roster: retire what has finished, lay roads for
@@ -802,7 +834,13 @@ namespace DvMod.RemoteDispatch
         /// itself only advanced once a second.
         public static void Supervise()
         {
-            if (!Enabled)
+            var canRun = CanRunInWorld;
+            if (canRun != lastCanRun)
+            {
+                lastCanRun = canRun;
+                Sessions.AddTag(ControlTag);
+            }
+            if (!canRun || !Main.settings.aiTrainsEnabled)
             {
                 pendingRebuild = null;
                 if (Count > 0 && RouteNetwork.IsAuthority
@@ -1030,6 +1068,7 @@ namespace DvMod.RemoteDispatch
             locoGroups = null;
             nextId = 1;
             nextSpawnTime = 0f;
+            lastCanRun = null;
             coachLiveries = null;
             pendingRebuild = null;
             AiTimetable.Reset();

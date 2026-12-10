@@ -260,6 +260,7 @@ namespace DvMod.RemoteDispatch
         /// can be asked for at a named road instead:
         ///
         ///     GET  /aiTrain                      what is running now
+        ///     POST /aiTrain/enabled?value=true   start or stop the scheduler
         ///     POST /aiTrain/spawn?origin=HB-F4SP put one there
         ///     POST /aiTrain/{id}/remove          take one away
         private static async Task HandleAiTrainRequest(HttpListenerContext context)
@@ -277,6 +278,33 @@ namespace DvMod.RemoteDispatch
             if (post && !Main.settings.permissions.HasJunctionPermission(context.User.Identity.Name))
             {
                 RenderError(context, 403, "Junction permission is required to manage ambient trains.");
+                return;
+            }
+
+            if (segments.Length == 3 && post && segments[2].TrimEnd('/') == "enabled")
+            {
+                if (!bool.TryParse(context.Request.QueryString.Get("value"), out var enabled))
+                {
+                    RenderError(context, 400, "Choose whether to turn AI trains on or off.");
+                    return;
+                }
+                var username = context.User.Identity.Name;
+                var status = await Updater.RunOnMainThread(() =>
+                {
+                    if (!Main.settings.permissions.HasJunctionPermission(username))
+                        return 403;
+                    if (!AiTrains.CanRunInWorld)
+                        return 409;
+                    if (AiTrains.SetEnabled(enabled) && Main.mod != null)
+                        Main.settings.Save(Main.mod);
+                    return 200;
+                }).ConfigureAwait(false);
+                if (status == 403)
+                    RenderError(context, 403, "Junction permission is required to manage ambient trains.");
+                else if (status == 409)
+                    RenderError(context, 409, "AI trains can be controlled from the host’s map.");
+                else
+                    Render200(context, new JValue(enabled));
                 return;
             }
 
