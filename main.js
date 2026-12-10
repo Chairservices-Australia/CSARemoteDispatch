@@ -1826,9 +1826,12 @@ function updateCouplingControls(carData) {
   const carsInRear = carData.carsInRear;
 
   locoControlCoupleButton.disabled = !canCouple;
-  locoControlUncoupleButton.disabled = carsInFront == 0 && carsInRear && 0;
+  const totalCars = carsInFront + carsInRear;
+  locoControlUncoupleButton.disabled = totalCars === 0;
 
-  if (locoControlUncoupleSelect.childElementCount == carsInFront + carsInRear) {
+  if (locoControlUncoupleSelect.childElementCount === totalCars
+    && (totalCars === 0
+      || locoControlUncoupleSelect.firstElementChild.value === String(carsInFront || -1))) {
     return;
   }
 

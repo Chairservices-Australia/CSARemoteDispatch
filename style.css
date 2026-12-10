@@ -790,6 +790,10 @@ body.theme-dark .followControl a.followControlButton.active svg {
   gap: 8px;
 }
 
+#aiRouteHead[hidden] {
+  display: none;
+}
+
 .routeEmpty {
   color: var(--rd-text-muted);
   font-style: italic;

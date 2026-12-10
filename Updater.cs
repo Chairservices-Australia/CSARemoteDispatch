@@ -12,11 +12,21 @@ namespace DvMod.RemoteDispatch
     {
         private static int mainThreadId;
         private static Updater? instance;
+        private static readonly object instanceLock = new object();
+        private readonly ConcurrentQueue<(Action Run, Action Cancel)> taskQueue =
+            new ConcurrentQueue<(Action, Action)>();
+
+        private void Awake()
+        {
+            lock (instanceLock)
+            {
+                mainThreadId = Thread.CurrentThread.ManagedThreadId;
+                instance = this;
+            }
+        }
 
         public void Start()
         {
-            mainThreadId = Thread.CurrentThread.ManagedThreadId;
-            instance = this;
             StartCoroutine(CheckPlayerTransformCoro());
             StartCoroutine(CheckTrainsetsCoro());
             StartCoroutine(DeferredEventsCoro());
@@ -38,6 +48,7 @@ namespace DvMod.RemoteDispatch
 
         private void OnDestroy()
         {
+            StopAcceptingWork();
             SceneManager.sceneLoaded -= OnSceneLoaded;
             SceneManager.sceneUnloaded -= OnSceneUnloaded;
         }
@@ -56,12 +67,27 @@ namespace DvMod.RemoteDispatch
 
         public static void Destroy()
         {
-            instance = null;
+            if (instance != null)
+            {
+                instance.StopAllCoroutines();
+                instance.StopAcceptingWork();
+            }
             if (rootObject != null)
             {
                 GameObject.Destroy(rootObject);
                 rootObject = null;
             }
+        }
+
+        private void StopAcceptingWork()
+        {
+            lock (instanceLock)
+            {
+                if (ReferenceEquals(instance, this))
+                    instance = null;
+            }
+            while (taskQueue.TryDequeue(out var work))
+                work.Cancel();
         }
 
         /// Run work that has to happen on the game thread but is too big for one
@@ -143,65 +169,51 @@ namespace DvMod.RemoteDispatch
                 // A burst of HTTP/network work must not monopolize a frame.
                 // Remaining actions stay queued for the next frame.
                 var remaining = 64;
-                while (remaining-- > 0 && taskQueue.TryDequeue(out var action))
-                    action();
+                while (remaining-- > 0 && taskQueue.TryDequeue(out var work))
+                    work.Run();
                 yield return null;
             }
         }
 
-        private static readonly ConcurrentQueue<Action> taskQueue = new ConcurrentQueue<Action>();
-
-        public static Task RunOnMainThread(Action action)
+        public static Task RunOnMainThread(Action action) => RunOnMainThread(() =>
         {
-            if (Thread.CurrentThread.ManagedThreadId == mainThreadId)
-            {
-                action();
-                return Task.CompletedTask;
-            }
-            var tcs = new TaskCompletionSource<bool>();
-            taskQueue.Enqueue(() =>
-            {
-                try
-                {
-                    action();
-                    tcs.SetResult(true);
-                }
-                catch (Exception e)
-                {
-                    tcs.SetException(e);
-                }
-            });
-            return tcs.Task;
-        }
+            action();
+            return true;
+        });
 
         public static Task<T> RunOnMainThread<T>(Func<T> func)
         {
-            if (Thread.CurrentThread.ManagedThreadId == mainThreadId)
+            lock (instanceLock)
             {
-                try
+                if (ReferenceEquals(instance, null))
+                    return Task.FromException<T>(new OperationCanceledException("The dispatch world is unavailable."));
+                if (Thread.CurrentThread.ManagedThreadId != mainThreadId)
                 {
-                    return Task.FromResult(func());
-                }
-                catch (Exception e)
-                {
-                    var failed = new TaskCompletionSource<T>();
-                    failed.SetException(e);
-                    return failed.Task;
+                    var tcs = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
+                    instance!.taskQueue.Enqueue((
+                        () =>
+                        {
+                            try
+                            {
+                                tcs.SetResult(func());
+                            }
+                            catch (Exception e)
+                            {
+                                tcs.SetException(e);
+                            }
+                        },
+                        () => tcs.SetCanceled()));
+                    return tcs.Task;
                 }
             }
-            var tcs = new TaskCompletionSource<T>();
-            taskQueue.Enqueue(() =>
+            try
             {
-                try
-                {
-                    tcs.SetResult(func());
-                }
-                catch (Exception e)
-                {
-                    tcs.SetException(e);
-                }
-            });
-            return tcs.Task;
+                return Task.FromResult(func());
+            }
+            catch (Exception e)
+            {
+                return Task.FromException<T>(e);
+            }
         }
     }
 }

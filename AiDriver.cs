@@ -112,7 +112,7 @@ namespace DvMod.RemoteDispatch
         private const float BrakingRate = 0.25f;
 
         /// Distance kept in hand at whatever is being stopped for.
-        private const float StopMarginMeters = 30f;
+        internal const float StopMarginMeters = 30f;
 
         /// Straight-line distance at which the run in to a stop starts being
         /// planned. Beyond this the line distance is a poor measure of the road
@@ -125,7 +125,7 @@ namespace DvMod.RemoteDispatch
         private const float MaxSpeedKph = 70f;
 
         /// Speed treated as stopped, in m/s.
-        private const float StoppedSpeed = 0.5f;
+        internal const float StoppedSpeed = 0.5f;
 
         /// How far each control may move in one tick. At four ticks a second
         /// this is about five seconds from shut to wide open.
@@ -157,7 +157,7 @@ namespace DvMod.RemoteDispatch
                 Fireman();
             }
 
-            if (route == null)
+            if (!train.HasIntactConsist || route == null || route.status == RouteStatus.Failed)
             {
                 // No road: stand still rather than coast on whatever was last
                 // asked for. The supervisor decides whether this is a working
@@ -171,8 +171,15 @@ namespace DvMod.RemoteDispatch
             if (route.stopIndex != lastStopIndex)
             {
                 if (lastStopIndex >= 0)
-                    dwellUntil = now + DwellSeconds;
+                    dwellUntil = 0f;
                 lastStopIndex = route.stopIndex;
+            }
+            if (route.stopIndex > 0 && dwellUntil <= 0f)
+            {
+                if (train.IsStopped)
+                    dwellUntil = now + DwellSeconds;
+                Apply(0f, 1f);
+                return;
             }
             if (now < dwellUntil)
             {
@@ -183,8 +190,9 @@ namespace DvMod.RemoteDispatch
             SetReverser(route);
 
             var speed = Mathf.Abs(loco!.GetForwardSpeed());
-            var target = TargetSpeed(route);
-            Whistle(now, route, speed, target);
+            var distance = DistanceToStop(route);
+            var target = TargetSpeed(route, distance);
+            Whistle(now, route, speed, target, distance);
             Drive(speed, target);
         }
 
@@ -230,7 +238,7 @@ namespace DvMod.RemoteDispatch
 
         /// Sound the whistle where a driver would: before starting away, on the
         /// run in to a call, and at intervals while out on the road.
-        private void Whistle(float now, TrainRoute route, float speed, float target)
+        private void Whistle(float now, TrainRoute route, float speed, float target, float distance)
         {
             var horn = controls!.Horn;
             if (horn == null || !Main.settings.aiTrainsWhistle)
@@ -251,10 +259,6 @@ namespace DvMod.RemoteDispatch
             {
                 // Away. The next stand gets its own departure.
                 departureSounded = false;
-
-                var end = Routing.RoadEnd(route);
-                var distance = end == null ? float.MaxValue : Vector3.Distance(
-                    loco!.transform.position - WorldMover.currentMove, end.Value);
 
                 if (distance < ApproachWhistleMeters && approachSoundedForStop != route.stopIndex)
                 {
@@ -305,7 +309,7 @@ namespace DvMod.RemoteDispatch
         /// The fastest this should be going just now, in m/s: the lowest of what
         /// the signals allow, what the road is posted at, what this mod caps
         /// them to, and what still leaves room to stop at the next stand.
-        private float TargetSpeed(TrainRoute route)
+        private float TargetSpeed(TrainRoute route, float distance)
         {
             var reading = Signalling.ReadFor(loco!);
 
@@ -315,8 +319,10 @@ namespace DvMod.RemoteDispatch
 
             // A road that is held - waiting on a signal, or short of a crossing
             // another train has - is a road that goes no further just now.
-            if (route.waitingForSignal || route.status == RouteStatus.Conflict)
+            if (!route.allocationApplied || route.waitingForSignal || route.status == RouteStatus.Conflict)
                 limit = 0f;
+            if (reading.passToCouple)
+                limit = Mathf.Min(limit, BrakingLimit(reading.approachingDistanceMeters));
 
             switch (reading.aspect)
             {
@@ -334,16 +340,19 @@ namespace DvMod.RemoteDispatch
                 break;
             }
 
-            var end = Routing.RoadEnd(route);
-            if (end != null)
-            {
-                var distance = Vector3.Distance(loco!.transform.position - WorldMover.currentMove,
-                    end.Value);
-                if (distance < ApproachRangeMeters)
-                    limit = Mathf.Min(limit, BrakingLimit(distance));
-            }
-
+            if (distance < ApproachRangeMeters)
+                limit = Mathf.Min(limit, BrakingLimit(distance));
             return Mathf.Max(0f, limit);
+        }
+
+        private float DistanceToStop(TrainRoute route)
+        {
+            var end = Routing.RoadEnd(route);
+            if (!end.HasValue)
+                return float.PositiveInfinity;
+            var displacement = loco!.transform.position - WorldMover.currentMove - end.Value;
+            displacement.y = 0f;
+            return displacement.magnitude;
         }
 
         /// The fastest a train can be going and still stand in the distance
@@ -380,8 +389,9 @@ namespace DvMod.RemoteDispatch
 
         private void Apply(float wantedThrottle, float wantedBrake)
         {
-            throttle = Mathf.Clamp01(Mathf.MoveTowards(throttle, wantedThrottle, MaxControlStep));
             brake = Mathf.Clamp01(Mathf.MoveTowards(brake, wantedBrake, MaxControlStep));
+            throttle = brake > 0f ? 0f
+                : Mathf.Clamp01(Mathf.MoveTowards(throttle, wantedThrottle, MaxControlStep));
             controls!.Throttle?.Set(throttle);
             controls.Brake?.Set(brake);
         }
@@ -727,20 +737,15 @@ namespace DvMod.RemoteDispatch
             }
 
             var now = Time.time;
-            var live = new HashSet<string>();
             foreach (var train in AiTrains.All)
             {
-                live.Add(train.id);
                 if (!drivers.TryGetValue(train.id, out var driver))
                     drivers[train.id] = driver = new AiDriver(train);
                 driver.Tick(now);
             }
-
-            if (drivers.Count == live.Count)
-                return;
-            foreach (var id in drivers.Keys.Where(id => !live.Contains(id)).ToList())
-                drivers.Remove(id);
         }
+
+        internal static void Remove(string id) => drivers.Remove(id);
 
         public static void Reset() => drivers.Clear();
     }

@@ -11,8 +11,9 @@ namespace DvMod.RemoteDispatch
     public static class Sessions
     {
         private static readonly TimeSpan SessionTimeout = TimeSpan.FromMinutes(5);
-        private static readonly object allSesssionsLock = new object();
-        private static readonly Dictionary<string, Session> allSessions = new Dictionary<string, Session>();
+        private static readonly object allSessionsLock = new object();
+        private static readonly Dictionary<(string username, string id), Session> allSessions =
+            new Dictionary<(string, string), Session>();
         private static readonly HashSet<string> AllTags = new HashSet<string>() { "cars", "jobs", "junctions", "player", "routes" };
 
         public static event Action<string>? OnSessionStarted;
@@ -34,20 +35,21 @@ namespace DvMod.RemoteDispatch
 
         public static HashSet<string> GetUsersWithActiveSessions()
         {
-            return new HashSet<string>(allSessions.Values.Select(s => s.username));
+            lock (allSessionsLock)
+                return new HashSet<string>(allSessions.Values.Select(s => s.username));
         }
 
         public static void AddTag(string tag)
         {
-            lock (allSesssionsLock)
+            lock (allSessionsLock)
             {
-                List<string>? timedOutSessions = null;
+                List<(string username, string id)>? timedOutSessions = null;
                 foreach (var kvp in allSessions)
                 {
                     var sessionId = kvp.Key;
                     var session = kvp.Value;
                     if (session.timeSinceLastFetch.Elapsed > SessionTimeout)
-                        (timedOutSessions ??= new List<string>()).Add(sessionId);
+                        (timedOutSessions ??= new List<(string, string)>()).Add(sessionId);
                     else
                         session.pendingTags.Add(tag);
                 }
@@ -57,7 +59,7 @@ namespace DvMod.RemoteDispatch
                 {
                     Main.DebugLog(() => $"Session {sessionId} timed out");
                     allSessions.Remove(sessionId);
-                    OnSessionEnded?.Invoke(sessionId);
+                    OnSessionEnded?.Invoke(sessionId.id);
                 }
             }
         }
@@ -65,18 +67,22 @@ namespace DvMod.RemoteDispatch
         private static async Task<IEnumerable<string>> GetTags(string username, string sessionId)
         {
             Session session;
-            lock (allSesssionsLock)
+            lock (allSessionsLock)
             {
-                if (!allSessions.TryGetValue(sessionId, out session))
+                var key = (username, sessionId);
+                if (!allSessions.TryGetValue(key, out var existing))
                 {
                     Main.DebugLog(() => $"Starting new session {sessionId} for user {username}");
                     session = new Session(username);
-                    allSessions.Add(sessionId, session);
+                    allSessions.Add(key, session);
                     OnSessionStarted?.Invoke(username);
                 }
+                else
+                {
+                    session = existing;
+                }
+                session.timeSinceLastFetch.Restart();
             }
-
-            session.timeSinceLastFetch.Restart();
 
             var tags = new HashSet<string>(session.pendingTags.TakeAll());
             if (tags.Count > 0)

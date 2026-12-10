@@ -21,6 +21,7 @@ namespace DvMod.RemoteDispatch
     {
         public readonly string id;
         public readonly List<TrainCar> cars;
+        public readonly List<string> carGuids;
 
         /// The road laid for this working, so it can be given back before the
         /// cars are deleted. Releasing an allocation reads the trainset, so
@@ -31,6 +32,7 @@ namespace DvMod.RemoteDispatch
         /// has got. The last entry is where it finishes and is deleted.
         public readonly List<string> stops;
         public int stopIndex;
+        public bool completed;
 
         /// When it was spawned, so a working that gets stuck behind something
         /// it cannot pass is eventually cleaned up rather than sitting on the
@@ -48,12 +50,11 @@ namespace DvMod.RemoteDispatch
         /// the time for reasons that clear on their own.
         public int roadlessPasses;
 
-        public void MarkOrientationChecked() => orientationChecked = true;
-
         public AiTrain(string id, List<TrainCar> cars, List<string> stops)
         {
             this.id = id;
             this.cars = cars;
+            carGuids = cars.Select(car => car.CarGUID).ToList();
             this.stops = stops;
             spawnedAt = Time.time;
         }
@@ -65,6 +66,19 @@ namespace DvMod.RemoteDispatch
             cars.Count == 0 || cars[0] == null ? null : cars[0].trainset;
 
         public bool Alive => cars.Count > 0 && cars.Any(car => car != null);
+
+        public bool HasIntactConsist
+        {
+            get
+            {
+                var set = Trainset;
+                return set != null && set.cars.Count == cars.Count
+                    && cars.All(car => car != null && car.trainset == set);
+            }
+        }
+
+        public bool IsStopped => cars.All(car =>
+            car == null || Mathf.Abs(car.GetForwardSpeed()) <= AiDriver.StoppedSpeed);
     }
 
     /// Ambient passenger workings: what they are made of, where they start, and
@@ -90,6 +104,7 @@ namespace DvMod.RemoteDispatch
         /// Clearance wanted beyond the length of the consist itself, so a
         /// working is never spawned into a track it only just fits.
         private const float SpawnMarginMeters = 20f;
+        internal const float StopClearanceMeters = AiDriver.StopMarginMeters + 15f;
 
         private static readonly Dictionary<string, AiTrain> active =
             new Dictionary<string, AiTrain>();
@@ -132,7 +147,7 @@ namespace DvMod.RemoteDispatch
                     new JProperty("routeStatus", route == null ? "none" : route.status.ToString()),
                     new JProperty("routeMessage", route?.message ?? ""),
                     new JProperty("destination", route?.destinationTrackId ?? ""),
-                    new JProperty("stopIndex", route?.stopIndex ?? -1)));
+                    new JProperty("stopIndex", train.stopIndex)));
             }
             return result;
         }
@@ -140,7 +155,10 @@ namespace DvMod.RemoteDispatch
         /// True when ambient workings should exist at all: turned on, world
         /// loaded, and this instance is the one that owns the world.
         public static bool Enabled =>
-            Main.settings.aiTrainsEnabled && !RouteNetwork.IsRemoteClient;
+            Main.settings.aiTrainsEnabled && WorldStreamingInit.IsLoaded
+            && !UnloadWatcher.isUnloading && !UnloadWatcher.isQuitting && RouteNetwork.IsAuthority;
+
+        public static int Capacity => Mathf.Clamp(Main.settings.aiTrainsMax, 1, 8);
 
         /// Every car belonging to an ambient working, by GUID. Used to keep them
         /// out of the save and to flag them on the map.
@@ -369,18 +387,12 @@ namespace DvMod.RemoteDispatch
         /// Put a working on the map. Returns null when there was nowhere to put
         /// it, which is not an error: the yards are busy and it will be tried
         /// again later.
-        public static AiTrain? Spawn(System.Random random) => Spawn(random, null, null);
-
-        public static AiTrain? Spawn(System.Random random, string? originStopId) =>
+        public static AiTrain? Spawn(System.Random random, string? originStopId = null) =>
             Spawn(random, originStopId, null);
 
-        /// As Spawn, but starting from a named station road when one is given,
-        /// and laid out a given way up when the caller already knows which way
-        /// round the last attempt came out.
-        public static AiTrain? Spawn(
-            System.Random random, string? originStopId, bool? forceFlip)
+        private static AiTrain? Spawn(System.Random random, string? originStopId, Rebuild? rebuild)
         {
-            if (!Enabled)
+            if (!Enabled || Count >= Capacity)
                 return null;
             var carSpawner = SingletonBehaviour<CarSpawner>.Instance;
             if (carSpawner == null)
@@ -390,7 +402,8 @@ namespace DvMod.RemoteDispatch
             if (plan == null)
                 return null;
 
-            var itinerary = AiTimetable.Compose(random, originStopId);
+            var itinerary = rebuild == null ? AiTimetable.Compose(random, originStopId)
+                : new AiTimetable.Itinerary { originTrackId = rebuild.origin, stops = rebuild.stops };
             if (itinerary == null)
                 return null;
 
@@ -404,14 +417,22 @@ namespace DvMod.RemoteDispatch
             if (track == null)
                 return null;
 
-            var roadLength = track.LogicTrack()?.length ?? 0.0;
-            var coachLength = carSpawner.GetTotalCarLiveriesLength(
-                new List<TrainCarLivery> { plan.Value.coach }, includeSeparationBetweenCars: true);
-            var spare = coachLength <= 0f ? 0 : (int)((roadLength - shortestLength) / coachLength);
-            var coaches = Mathf.Clamp(
-                Mathf.Min(plan.Value.wantedCoaches, MinCoaches + Mathf.Max(0, spare)),
-                MinCoaches, MaxCoaches);
+            var maximumLength = track.LogicTrack().length - SpawnMarginMeters;
+            foreach (var stop in itinerary.stops.Where(stop => !RouteDestination.IsRegional(stop)))
+            {
+                var longest = RouteDestination.Goals(stop)
+                    .Where(goal => goal != null && goal.LogicTrack()?.IsFree() == true)
+                    .Select(goal => TrackGraph.TrackLength(goal))
+                    .DefaultIfEmpty(0f).Max();
+                maximumLength = System.Math.Min(maximumLength, longest - StopClearanceMeters);
+            }
+            if (shortestLength - SpawnMarginMeters > maximumLength)
+                return null;
+            var coaches = plan.Value.wantedCoaches;
             var consist = BuildConsist(plan.Value, coaches);
+            while (coaches > MinCoaches && carSpawner.GetTotalCarLiveriesLength(
+                consist, includeSeparationBetweenCars: true) > maximumLength)
+                consist = BuildConsist(plan.Value, --coaches);
 
             // Which way the road out of here runs, before there is a train to
             // ask. Everything about how the consist is laid out follows from
@@ -421,7 +442,7 @@ namespace DvMod.RemoteDispatch
                 return null;   // no road out of here to the first call
 
             var locoPrefab = plan.Value.group.liveries[0].prefab;
-            var layout = ChooseLayout(consist, track, travel.Value, locoPrefab, forceFlip);
+            var layout = ChooseLayout(consist, track, travel.Value, locoPrefab, rebuild?.flip);
             if (layout == null)
                 return null;
 
@@ -429,14 +450,25 @@ namespace DvMod.RemoteDispatch
             // way registers a debt tracker with LocoDebtController, and the
             // player is then billed for the fuel and damage of a train they
             // never asked for. Player-spawned cars get a dummy tracker instead.
+            var spawnData = layout.Value.data;
             var cars = carSpawner.SpawnCars(
-                layout.Value.data,
-                preventAutoCoupleOnLastCars: true,
+                spawnData,
+                preventAutoCoupleOnLastCars: false,
                 applyHandbrakeOnLastCars: false,
                 playerSpawnedCars: true);
 
             if (cars == null || cars.Count == 0)
                 return null;
+            if (cars.Count != consist.Count || cars.Any(car => car == null))
+            {
+                carSpawner.DeleteTrainCars(cars.Where(car => car != null).ToList(), forceInstantDestroy: true);
+                return null;
+            }
+            var last = cars.Count - 1;
+            (spawnData.carData[0].orientationReversed ? cars[0].rearCoupler : cars[0].frontCoupler)
+                .preventAutoCouple = true;
+            (spawnData.carData[last].orientationReversed ? cars[last].frontCoupler : cars[last].rearCoupler)
+                .preventAutoCouple = true;
             var flip = layout.Value.flipped;
 
             var id = "ai" + nextId++;
@@ -444,10 +476,10 @@ namespace DvMod.RemoteDispatch
             {
                 originTrackId = itinerary.originTrackId,
                 spawnFlipped = flip,
+                orientationChecked = rebuild != null,
             };
             active[id] = train;
-            foreach (var car in cars.Where(car => car != null))
-                aiCarGuids.Add(car.CarGUID);
+            aiCarGuids.UnionWith(train.carGuids);
             PrepareForService(cars);
 
             Main.DebugLog(() =>
@@ -461,7 +493,7 @@ namespace DvMod.RemoteDispatch
         ///
         /// One ID can name several RailTrack objects - modded layouts routinely
         /// duplicate an ID across the physical segments of one road - so the
-        /// longest free one is taken rather than the first.
+        /// shortest free segment that fits is selected.
         private static RailTrack? FindSpawnTrack(string stopId, float wantedLength)
         {
             RailTrack? best = null;
@@ -473,7 +505,8 @@ namespace DvMod.RemoteDispatch
                 var logic = track.LogicTrack();
                 if (logic == null || logic.ID == null || logic.ID.IsGeneric())
                     continue;
-                if (logic.length < wantedLength || !logic.IsFree())
+                if (logic.length < wantedLength || logic.length > AiTimetable.MaxStationRoadMeters
+                    || !logic.IsFree())
                     continue;
                 // The shortest road the train fits in, not the longest. A long
                 // component is a running line more often than it is a siding,
@@ -739,14 +772,16 @@ namespace DvMod.RemoteDispatch
         private sealed class Rebuild
         {
             public readonly string origin;
+            public readonly List<string> stops;
             public readonly bool flip;
             public int attemptsLeft;
 
-            public Rebuild(string origin, bool flip, int attemptsLeft)
+            public Rebuild(AiTrain train)
             {
-                this.origin = origin;
-                this.flip = flip;
-                this.attemptsLeft = attemptsLeft;
+                origin = train.originTrackId;
+                stops = train.stops;
+                flip = !train.spawnFlipped;
+                attemptsLeft = RebuildAttempts;
             }
         }
 
@@ -769,7 +804,9 @@ namespace DvMod.RemoteDispatch
         {
             if (!Enabled)
             {
-                if (Count > 0)
+                pendingRebuild = null;
+                if (Count > 0 && RouteNetwork.IsAuthority
+                    && !UnloadWatcher.isUnloading && !UnloadWatcher.isQuitting)
                     DespawnAll();
                 return;
             }
@@ -793,26 +830,31 @@ namespace DvMod.RemoteDispatch
                     continue;
                 }
 
-                // A consist that has not finished coupling up has no trainset
-                // yet, and nothing here can be judged without one. Waiting is
-                // not a reason to take a working off the map.
-                var setId = trainsetId(train);
-                if (setId < 0)
+                if (train.completed)
+                {
+                    if (train.IsStopped)
+                        Despawn(train);
                     continue;
+                }
 
-                // The road this train holds, found by the train rather than by
-                // the ID it was given. Rerouting around an obstruction books a
-                // fresh road under a new ID, so a working that had merely been
-                // sent round the houses looked to have finished.
-                var road = Routing.AllRoutes().FirstOrDefault(candidate =>
-                    candidate.trainsetId == setId && candidate.status != RouteStatus.Cleared);
+                // Coupling completes after spawning. Give it time, then release
+                // the road and retire a working that has split or joined other cars.
+                if (!train.HasIntactConsist)
+                {
+                    if (!string.IsNullOrEmpty(train.routeId) || Time.time - train.spawnedAt >= 15f)
+                        Despawn(train);
+                    continue;
+                }
 
+                var road = Routing.GetRoute(train.routeId);
                 if (road != null && road.status != RouteStatus.Failed)
                 {
-                    train.routeId = road.id;
                     train.roadlessPasses = 0;
                     continue;
                 }
+
+                if (!train.orientationChecked && pendingRebuild != null)
+                    continue;
 
                 // No road, or one that would not plan. Either way the thing to
                 // do is ask for another; a road is refused all the time for
@@ -824,16 +866,12 @@ namespace DvMod.RemoteDispatch
                     continue;
                 }
 
-                // Only a working that has held a road and then had none for
-                // several passes running has actually finished. Deciding that
-                // from a single look was taking trains off the map the moment
-                // anything went briefly wrong.
-                if (string.IsNullOrEmpty(train.routeId))
-                    continue;
+                if (!active.ContainsKey(train.id))
+                    continue;   // an orientation rebuild already retired this consist
                 if (++train.roadlessPasses < RoadlessPassesBeforeRetiring)
                     continue;
 
-                Main.DebugLog(() => $"AI train {train.id} has finished or is stuck; removing");
+                Main.DebugLog(() => $"AI train {train.id} could not get a road; removing");
                 Despawn(train);
             }
 
@@ -842,12 +880,11 @@ namespace DvMod.RemoteDispatch
             // for it, and something else taking that road would strand it.
             if (pendingRebuild != null)
             {
-                var rebuilt = Spawn(random, pendingRebuild.origin, pendingRebuild.flip);
+                if (Count >= Capacity)
+                    return;
+                var rebuilt = Spawn(random, null, pendingRebuild);
                 if (rebuilt != null)
                 {
-                    // Already known to be the right way round; checking it again
-                    // could only send it back round this same loop.
-                    rebuilt.MarkOrientationChecked();
                     Main.DebugLog(() =>
                         $"AI train {rebuilt.id} rebuilt at {pendingRebuild!.origin}");
                     pendingRebuild = null;
@@ -861,7 +898,7 @@ namespace DvMod.RemoteDispatch
                 return;
             }
 
-            if (Count >= Mathf.Max(1, Main.settings.aiTrainsMax))
+            if (Count >= Capacity)
                 return;
             if (Time.time < nextSpawnTime)
                 return;
@@ -871,12 +908,6 @@ namespace DvMod.RemoteDispatch
             // the map empty for far longer than intended.
             nextSpawnTime = Time.time
                 + (Spawn(random) == null ? RetrySpawnSeconds : SpawnIntervalSeconds);
-        }
-
-        private static int trainsetId(AiTrain train)
-        {
-            var trainset = train.Trainset;
-            return trainset == null ? -1 : trainset.id;
         }
 
         /// Lay the road a working runs. Failure is not fatal: the trainset may
@@ -904,16 +935,15 @@ namespace DvMod.RemoteDispatch
                 return false;
             }
 
-            var route = Routing.SetRoute(trainset, train.stops);
+            var route = Routing.SetRoute(trainset, train.stops, startStop: train.stopIndex,
+                aiTrain: train);
             if (route.status == RouteStatus.Failed)
             {
                 Main.DebugLog(() =>
                     $"AI train {train.id} could not be given a road: {route.message}");
                 return false;
             }
-            route.requestedBy = train.id;
             Routing.PublishRoutes();
-            train.routeId = route.id;
             Main.DebugLog(() => $"AI train {train.id} took road {route.id}");
 
             // Whether the loco actually ended up leading. Reported rather than
@@ -940,8 +970,7 @@ namespace DvMod.RemoteDispatch
                     // have actually gone.
                     Main.DebugLog(() => $"AI train {train.id} is propelling; "
                         + "will be built the other way round");
-                    pendingRebuild = new Rebuild(
-                        train.originTrackId, !train.spawnFlipped, RebuildAttempts);
+                    pendingRebuild = new Rebuild(train);
                     Despawn(train);
                     return false;
                 }
@@ -969,22 +998,22 @@ namespace DvMod.RemoteDispatch
                 train.routeId = "";
             }
 
-            foreach (var car in train.cars.Where(car => car != null))
-                aiCarGuids.Remove(car.CarGUID);
-
             var carSpawner = SingletonBehaviour<CarSpawner>.Instance;
             var toDelete = train.cars.Where(car => car != null).ToList();
             if (carSpawner != null && toDelete.Count > 0)
-                carSpawner.DeleteTrainCars(toDelete);
+                carSpawner.DeleteTrainCars(toDelete, forceInstantDestroy: true);
+            aiCarGuids.ExceptWith(train.carGuids);
 
             train.cars.Clear();
             active.Remove(train.id);
+            AiDrivers.Remove(train.id);
             Main.DebugLog(() => $"AI train {train.id} despawned");
             CarUpdater.ForceCarRefresh();
         }
 
         public static void DespawnAll()
         {
+            pendingRebuild = null;
             foreach (var train in active.Values.ToList())
                 Despawn(train);
             active.Clear();

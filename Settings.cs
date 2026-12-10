@@ -57,8 +57,6 @@ namespace DvMod.RemoteDispatch
         public float mapImageMaxX = 16384f;
         public float mapImageMaxZ = 16384f;
 
-        public readonly string? version = Main.mod?.Info.Version;
-
         const char EnDash = '\u2013';
         private string uncommittedPort = "initial";
         private string uncommittedMinX = "initial";
@@ -203,16 +201,20 @@ namespace DvMod.RemoteDispatch
             GUILayout.Label(aiTrainsMax.ToString(), GUILayout.Width(50f));
             GUILayout.EndHorizontal();
 
-            // Until the timetable drives them, this is the only way to put one
-            // on the map - and it stays useful after that for checking a spawn
-            // without waiting for the schedule to come round.
             GUILayout.BeginHorizontal(GUILayout.ExpandWidth(false));
             if (GUILayout.Button("Spawn one now", GUILayout.Width(150f)))
             {
-                var spawned = AiTrains.Spawn(new System.Random());
-                aiTrainsMessage = spawned == null
-                    ? "Nothing spawned - no steam loco available, or no free track long enough."
-                    : $"Spawned {spawned.id} ({spawned.cars.Count} cars).";
+                if (!AiTrains.Enabled)
+                    aiTrainsMessage = "Enable ambient trains in a loaded world you are hosting.";
+                else if (AiTrains.Count >= AiTrains.Capacity)
+                    aiTrainsMessage = "The ambient train limit has been reached.";
+                else
+                {
+                    var spawned = AiTrains.Spawn(new System.Random());
+                    aiTrainsMessage = spawned == null
+                        ? "No ambient train could spawn. Enable logging for details."
+                        : $"Spawned {spawned.id} ({spawned.cars.Count} cars).";
+                }
             }
             if (GUILayout.Button("Remove all", GUILayout.Width(150f)))
             {
@@ -226,13 +228,19 @@ namespace DvMod.RemoteDispatch
                 : $"{AiTrains.Count} on the map.");
 
             GUILayout.Label("Steam locos allowed to work them (livery IDs, comma separated):");
-            aiTrainsLocoIds = GUILayout.TextField(aiTrainsLocoIds ?? "", GUILayout.Width(360f));
+            var locoIds = GUILayout.TextField(aiTrainsLocoIds ?? "", GUILayout.Width(360f));
             GUILayout.Label("Blank allows every steam loco, shunting engines included. Enable"
                 + " logging to see the IDs the game has registered.");
 
             GUILayout.Label("Tenders for steam locos from other mods, one \"loco=tender\" per line:");
-            aiTrainsTenderPairs = GUILayout.TextArea(
+            var tenderPairs = GUILayout.TextArea(
                 aiTrainsTenderPairs ?? "", GUILayout.Width(360f), GUILayout.Height(48f));
+            if (locoIds != aiTrainsLocoIds || tenderPairs != aiTrainsTenderPairs)
+            {
+                aiTrainsLocoIds = locoIds;
+                aiTrainsTenderPairs = tenderPairs;
+                AiTrains.ResetRoster();
+            }
             GUILayout.Label("Only needed for a loco that hauls a separate tender. Enable logging"
                 + " and reload the world to list the livery IDs the game has registered.");
 
@@ -244,14 +252,15 @@ namespace DvMod.RemoteDispatch
 
         override public void Save(UnityModManager.ModEntry entry)
         {
-            Save<Settings>(this, entry);
+            lock (permissions.SyncRoot)
+                Save<Settings>(this, entry);
         }
 
         /// Whether a steam loco of this livery may work an ambient train. An
         /// empty list allows every one the game has.
         public bool AllowsAiLoco(string locoLiveryId)
         {
-            if (string.IsNullOrEmpty(aiTrainsLocoIds))
+            if (string.IsNullOrWhiteSpace(aiTrainsLocoIds))
                 return true;
             foreach (var part in aiTrainsLocoIds.Split(',', '\n'))
             {
@@ -300,40 +309,45 @@ namespace DvMod.RemoteDispatch
         }
 
         public readonly List<PlayerPermissions> permissions = new List<PlayerPermissions>();
-
-        public Permissions()
-        {
-            Sessions.OnSessionStarted += OnSessionStarted;
-        }
+        internal readonly object SyncRoot = new object();
 
         public bool HasJunctionPermission(string username)
         {
-            return permissions.Find(p => p.name == username)?.canToggleJunctions ?? false;
+            lock (SyncRoot)
+                return permissions.Find(p => p.name == username)?.canToggleJunctions ?? false;
         }
 
         public bool HasLocoControlPermission(string username)
         {
-            return permissions.Find(p => p.name == username)?.canControlLocomotives ?? false;
+            lock (SyncRoot)
+                return permissions.Find(p => p.name == username)?.canControlLocomotives ?? false;
         }
 
-        private void OnSessionStarted(string username)
+        internal void AddUser(string username)
         {
-            if (!permissions.Any(p => p.name == username))
+            lock (SyncRoot)
             {
-                permissions.Add(new PlayerPermissions(username));
-                permissions.Sort((a, b) => StringComparer.OrdinalIgnoreCase.Compare(a.name, b.name));
+                if (!permissions.Any(p => p.name == username))
+                {
+                    permissions.Add(new PlayerPermissions(username));
+                    permissions.Sort((a, b) => StringComparer.OrdinalIgnoreCase.Compare(a.name, b.name));
+                }
             }
         }
 
         public void Draw()
         {
-            GUILayout.Label("Dispatcher permissions:");
-            GUILayout.BeginHorizontal("box", GUILayout.ExpandWidth(false));
-            DrawNamesColumn();
-            DrawConnectedColumn();
-            DrawJunctionsColumn();
-            DrawLocoControlColumn();
-            GUILayout.EndHorizontal();
+            var connectedUsers = Sessions.GetUsersWithActiveSessions();
+            lock (SyncRoot)
+            {
+                GUILayout.Label("Dispatcher permissions:");
+                GUILayout.BeginHorizontal("box", GUILayout.ExpandWidth(false));
+                DrawNamesColumn();
+                DrawColumn("Connected", p => GUILayout.Toggle(connectedUsers.Contains(p.name), ""));
+                DrawJunctionsColumn();
+                DrawLocoControlColumn();
+                GUILayout.EndHorizontal();
+            }
         }
 
         private void DrawColumn(string label, Action<PlayerPermissions> action)
@@ -348,12 +362,6 @@ namespace DvMod.RemoteDispatch
         private void DrawNamesColumn()
         {
             DrawColumn("Name", p => GUILayout.Label(p.name));
-        }
-
-        private void DrawConnectedColumn()
-        {
-            var connectedUsers = Sessions.GetUsersWithActiveSessions();
-            DrawColumn("Connected", p => GUILayout.Toggle(connectedUsers.Contains(p.name), ""));
         }
 
         private void DrawJunctionsColumn()

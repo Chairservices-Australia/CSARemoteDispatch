@@ -301,7 +301,8 @@ namespace DvMod.RemoteDispatch
         /// have picked. The calls after it are chosen exactly as usual.
         private static Itinerary? ComposeFrom(System.Random random, string originStopId)
         {
-            var origin = Stations.FirstOrDefault(station =>
+            var departureStations = Stations.Where(CanStartHere).ToList();
+            var origin = departureStations.FirstOrDefault(station =>
                 station.platforms.Contains(originStopId) || station.sidings.Contains(originStopId));
 
             // A track ID has a long form and a short one - "HB-F-04-SP" and
@@ -312,7 +313,7 @@ namespace DvMod.RemoteDispatch
                 var wantedGoals = RouteDestination.Goals(originStopId);
                 if (wantedGoals.Count > 0)
                 {
-                    foreach (var station in Stations)
+                    foreach (var station in departureStations)
                     {
                         var match = station.sidings.Concat(station.platforms).FirstOrDefault(
                             stop => RouteDestination.Goals(stop).Overlaps(wantedGoals));
@@ -472,7 +473,7 @@ namespace DvMod.RemoteDispatch
         }
 
         /// Longer than this and it is a running line, not a station road.
-        private const double MaxStationRoadMeters = 900.0;
+        internal const double MaxStationRoadMeters = 900.0;
 
         /// Nothing standing on any of the rails this stop names. A regional
         /// platform is a section of main line, so it is judged by the tracks the

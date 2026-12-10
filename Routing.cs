@@ -45,6 +45,7 @@ namespace DvMod.RemoteDispatch
         /// stop in hand, which is what the rest of the class plans towards.
         public List<string> stops = new List<string>();
         public int stopIndex;
+        public World.Position? regionalStopCenter;
 
         public int priority;                       // tie-breaker for equally close approaches
         public RouteStatus status = RouteStatus.Active;
@@ -158,6 +159,7 @@ namespace DvMod.RemoteDispatch
             reversalTrackId = "";
             reversalSignalName = "";
             runOutMeters = 0f;
+            regionalStopCenter = null;
             allocatedUpTo = int.MaxValue;
             heldShortOf = "";
             heldForApproach = false;
@@ -180,11 +182,8 @@ namespace DvMod.RemoteDispatch
         /// themselves and are not there to be amended, so a page keeps them out
         /// of the roads a dispatcher is actually working.
         ///
-        /// Asked of the train rather than kept as a flag on the road. A road is
-        /// re-laid from scratch whenever its train is rerouted, and the new one
-        /// carried no flag - so an ambient working reappeared among the
-        /// dispatcher's own roads the first time anything got in its way.
-        public bool IsAi => AiTrains.IsAiTrainset(trainsetId);
+        public AiTrain? aiTrain;
+        public bool IsAi => aiTrain != null;
     }
 
     /// Route planning and safe junction setting.
@@ -469,6 +468,14 @@ namespace DvMod.RemoteDispatch
 
         public static IEnumerable<TrainRoute> AllRoutes() => routes.Values;
 
+        public static bool ClearDispatchedRoute(string id)
+        {
+            if (GetRoute(id)?.IsAi == true)
+                return false;
+            ClearRoute(id);
+            return true;
+        }
+
         public static void ClearRoute(string id)
         {
             if (RouteNetwork.RequestClear(id))
@@ -525,7 +532,8 @@ namespace DvMod.RemoteDispatch
         /// train will actually stand when it starts, and that is not known until
         /// the leg before it has been run.
         public static TrainRoute SetRoute(
-            Trainset trainset, IList<string> stops, bool allowReversal = true, int startStop = 0)
+            Trainset trainset, IList<string> stops, bool allowReversal = true, int startStop = 0,
+            AiTrain? aiTrain = null)
         {
             var sequence = nextRouteId++;
             var route = new TrainRoute
@@ -535,7 +543,15 @@ namespace DvMod.RemoteDispatch
                 sequence = sequence,
                 colorIndex = NextFreeColorIndex(),
                 stops = RouteDestination.SplitStops(RouteDestination.JoinStops(stops)),
+                aiTrain = aiTrain,
+                requestedBy = aiTrain?.id ?? "",
             };
+            if (aiTrain == null && AiTrains.IsAiTrainset(trainset.id))
+            {
+                route.status = RouteStatus.Failed;
+                route.message = "Ambient trains manage their own roads.";
+                return route;
+            }
             if (route.stops.Count == 0)
             {
                 route.status = RouteStatus.Failed;
@@ -575,6 +591,8 @@ namespace DvMod.RemoteDispatch
                 if (!routes.Values.Any(existing => existing.trainsetId == trainset.id))
                 {
                     routes[route.id] = route;
+                    if (aiTrain != null)
+                        aiTrain.routeId = route.id;
                     Sessions.AddTag("routes");
                 }
                 return route;
@@ -588,6 +606,8 @@ namespace DvMod.RemoteDispatch
             ReplaceRoadsFor(trainset.id);
 
             routes[route.id] = route;
+            if (aiTrain != null)
+                aiTrain.routeId = route.id;
             TryActivate(route);
             Sessions.AddTag("routes");
             return route;
@@ -629,7 +649,27 @@ namespace DvMod.RemoteDispatch
             // A destination is a set of tracks, not one: a named platform can be
             // several RailTrack objects sharing an ID, and a junction stop is
             // every rail that meets it. See RouteDestination.
-            var goals = RouteDestination.Goals(destinationTrackId);
+            var regional = RouteDestination.IsRegional(destinationTrackId);
+            var goals = new HashSet<RailTrack>();
+            if (!regional)
+                goals = RouteDestination.Goals(destinationTrackId);
+            else if (Stations.TryRegionalStation(destinationTrackId
+                .Substring(RouteDestination.RegionalPrefix.Length), out var regionalTracks, out var center))
+            {
+                goals.UnionWith(regionalTracks);
+                route.regionalStopCenter = center;
+            }
+            if (route.IsAi && !regional && goals.Count > 0)
+            {
+                var minimumLength = ConsistLength(trainset) + AiTrains.StopClearanceMeters;
+                goals.RemoveWhere(track => TrackGraph.TrackLength(track) < minimumLength);
+                if (goals.Count == 0)
+                {
+                    route.status = RouteStatus.Failed;
+                    route.message = "The destination is too short for this train.";
+                    return false;
+                }
+            }
             if (goals.Count == 0)
             {
                 route.status = RouteStatus.Failed;
@@ -665,7 +705,7 @@ namespace DvMod.RemoteDispatch
             }
             bool IsBlocked(TrackGraph.Step step) =>
                 occupiedByOthers.Contains(step.track)
-                && (!goals.Contains(step.track) || poweredByOthers.Contains(step.track));
+                && (route.IsAi || !goals.Contains(step.track) || poweredByOthers.Contains(step.track));
             List<TrackGraph.Step>? path = null;
             var chosen = candidates[0];
             var shortestLength = float.MaxValue;
@@ -1538,7 +1578,7 @@ namespace DvMod.RemoteDispatch
             var distance = 0f;
             if (frontIndex < route.pathSteps.Count)
             {
-                var exit = TrackGraph.EndPosition(route.pathSteps[frontIndex]);
+                var exit = TrackGraph.EndPosition(route.pathSteps[frontIndex]) - WorldMover.currentMove;
                 var nearest = float.PositiveInfinity;
                 var cars = trainset?.cars;
                 if (cars != null)
@@ -1745,6 +1785,8 @@ namespace DvMod.RemoteDispatch
                     return;
                 route.message = "Arrived at "
                     + RouteDestination.Describe(route.destinationTrackId) + ".";
+                if (route.aiTrain != null)
+                    route.aiTrain.completed = true;
                 ClearRoute(route.id);
                 return;
             }
@@ -1776,10 +1818,9 @@ namespace DvMod.RemoteDispatch
         {
             if (RouteDestination.IsRegional(route.destinationTrackId))
             {
-                var stationId = route.destinationTrackId
-                    .Substring(RouteDestination.RegionalPrefix.Length);
-                if (!Stations.TryRegionalStation(stationId, out _, out var center))
+                if (!route.regionalStopCenter.HasValue)
                     return false;
+                var center = route.regionalStopCenter.Value;
                 var regionalCars = FindTrainset(route.trainsetId)?.cars;
                 if (regionalCars == null)
                     return false;
@@ -1806,7 +1847,7 @@ namespace DvMod.RemoteDispatch
             // Any vehicle, not the leading one: a train that is propelling puts
             // its far end at the junction first, and either way the consist has
             // reached the turnout.
-            var position = junction.position;
+            var position = junction.position - WorldMover.currentMove;
             foreach (var car in cars)
             {
                 if (car == null || car.Bogies == null)
@@ -1842,6 +1883,8 @@ namespace DvMod.RemoteDispatch
             ReleaseAllocation(route);
             route.ResetLeg();
             route.stopIndex++;
+            if (route.aiTrain != null)
+                route.aiTrain.stopIndex = route.stopIndex;
             route.destinationTrackId = route.stops[route.stopIndex];
 
             var stopLabel = "Stop " + (route.stopIndex + 1) + " of " + route.stops.Count;
@@ -1851,6 +1894,7 @@ namespace DvMod.RemoteDispatch
                 // somewhere real, and the driver needs to see why the rest of
                 // the itinerary cannot be run from there.
                 route.message = "Arrived at " + arrivedAt + ". " + route.message;
+                Sessions.AddTag("routes");
                 return true;
             }
             route.notice = stopLabel + ", after " + arrivedAt + ". ";
@@ -1903,10 +1947,12 @@ namespace DvMod.RemoteDispatch
         {
             if (route.rerouteCount >= MaxReroutes)
             {
+                ReleaseAllocation(route);
                 route.status = RouteStatus.Failed;
                 route.message = "Gave up after " + MaxReroutes + " attempts to re-lay this"
                     + " road without the train getting anywhere on it (last attempt: "
                     + cause + "). Set the road again from where the train stands.";
+                Sessions.AddTag("routes");
                 return;
             }
             Main.DebugLog(() =>
@@ -1928,8 +1974,9 @@ namespace DvMod.RemoteDispatch
             var attempts = route.rerouteCount + 1;
             ClearRoute(route.id);
 
-            var replacement = SetRoute(trainset, stops, startStop: startStop);
+            var replacement = SetRoute(trainset, stops, startStop: startStop, aiTrain: route.aiTrain);
             replacement.rerouteCount = attempts;
+            replacement.requestedBy = route.requestedBy;
             if (replacement.status != RouteStatus.Failed)
                 replacement.message = "Rerouted (" + attempts + "). " + replacement.message;
         }
@@ -1962,7 +2009,7 @@ namespace DvMod.RemoteDispatch
                 // train is only being brought up to.
                 var isDestination = i == route.pathTracks.Count - 1
                     && !RouteDestination.IsJunction(route.destinationTrackId);
-                if (isDestination && !powered.Contains(track))
+                if (isDestination && !route.IsAi && !powered.Contains(track))
                     continue;
                 return track;
             }
@@ -2012,7 +2059,8 @@ namespace DvMod.RemoteDispatch
             // expensive reversal search every retry would hitch the host and
             // could instruct a moving train to change ends unexpectedly.
             var replacement = SetRoute(
-                trainset, route.stops, allowReversal: false, startStop: route.stopIndex);
+                trainset, route.stops, allowReversal: false, startStop: route.stopIndex,
+                aiTrain: route.aiTrain);
             if (replacement.status != RouteStatus.Failed)
             {
                 // Deliberately not charged to rerouteCount. That budget is for
@@ -2032,6 +2080,8 @@ namespace DvMod.RemoteDispatch
             ReleaseAllocation(replacement);
             routes.Remove(replacement.id);
             routes[route.id] = route;
+            if (route.aiTrain != null)
+                route.aiTrain.routeId = route.id;
             Sessions.AddTag("routes");
             return true;
         }
@@ -2160,12 +2210,6 @@ namespace DvMod.RemoteDispatch
         /// Asking here means a consist can be laid out facing the way it is
         /// going to go, which is worth doing because a spawned consist cannot be
         /// turned round afterwards.
-        public static bool? PreviewDeparture(RailTrack origin, string destinationTrackId) =>
-            PreviewDeparture(origin, destinationTrackId, out _);
-
-        /// As above, and reports what the better of the two roads costs, so a
-        /// caller can decline a journey that is out of all proportion to the
-        /// distance between its ends.
         public static bool? PreviewDeparture(
             RailTrack origin, string destinationTrackId, out float cost)
         {
@@ -2176,20 +2220,11 @@ namespace DvMod.RemoteDispatch
             if (goals.Count == 0)
                 return null;
 
-            // The same rule the planner uses, including letting a road end on
-            // its own destination even when something is standing there.
-            //
-            // This asked for tracks occupied by "others" against a trainset ID
-            // of -1, which no trainset has - so every occupied track in the
-            // world counted, the destination included. Around a yard with stock
-            // standing in it that left only the long way round reachable, and
-            // because a road out of the end the loco faces beats a shorter one
-            // outright, the train was then committed to it.
+            // Ambient trains require an unoccupied road through the destination.
             var occupiedByOthers = new HashSet<RailTrack>();
             var poweredByOthers = new HashSet<RailTrack>();
             Occupancy.OccupiedTracksByOthers(
                 int.MinValue, occupiedByOthers, poweredByOthers, requireFresh: true);
-            occupiedByOthers.ExceptWith(goals.Where(track => !poweredByOthers.Contains(track)));
             bool IsBlocked(TrackGraph.Step step) => occupiedByOthers.Contains(step.track);
 
             float? CostOf(bool enteredViaIn)
@@ -2254,12 +2289,20 @@ namespace DvMod.RemoteDispatch
             return alongRoute.normalized;
         }
 
-        /// Where the road in hand finishes, for judging the run in to a stop.
+        /// Where the road in hand finishes, in absolute world coordinates.
         public static Vector3? RoadEnd(TrainRoute route)
         {
             if (route == null || route.pathSteps.Count == 0)
                 return null;
-            return TrackGraph.EndPosition(route.pathSteps[route.pathSteps.Count - 1]);
+            var end = TrackGraph.EndPosition(route.pathSteps[route.pathSteps.Count - 1])
+                - WorldMover.currentMove;
+            if ((!route.hasReverseLeg || route.onReverseLeg) && route.regionalStopCenter.HasValue)
+            {
+                var center = route.regionalStopCenter.Value;
+                end.x = (float)center.x;
+                end.z = (float)center.z;
+            }
+            return end;
         }
 
         private static Vector3 CentreOf(RailTrack track)
@@ -2285,6 +2328,11 @@ namespace DvMod.RemoteDispatch
                 {
                     if (route.status == RouteStatus.Failed || route.status == RouteStatus.Cleared)
                         continue;
+                    if (route.aiTrain != null && !route.aiTrain.HasIntactConsist)
+                    {
+                        ClearRoute(route.id);
+                        continue;
+                    }
                     if (HandleLiveObstruction(route))
                         continue;
                     if (!route.allocationApplied)
@@ -2301,6 +2349,8 @@ namespace DvMod.RemoteDispatch
                     UpdateProgress(route);
                     if (!routes.ContainsKey(route.id))
                         continue;   // arrived or rerouted during the update
+                    if (route.status == RouteStatus.Failed)
+                        continue;
                     // A train working towards a reversal is travelling the way
                     // it was told to; the direction check would read the coming
                     // change of ends as running the wrong way and re-lay the
