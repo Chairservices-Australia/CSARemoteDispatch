@@ -740,6 +740,22 @@ const routeStationSelect = document.getElementById('routeStationSelect');
 const routeTrackSelect = document.getElementById('routeTrackSelect');
 const routeMessage = document.getElementById('routeMessage');
 const routeList = document.getElementById('routeList');
+const aiRouteList = document.getElementById('aiRouteList');
+const aiRouteHead = document.getElementById('aiRouteHead');
+const aiRouteToggle = document.getElementById('aiRouteToggle');
+
+/// Whether timetabled workings are being shown. Off to begin with: they are
+/// scenery, and a dispatcher opening the page wants the roads they set.
+let showAiRoutes = false;
+
+/// The last route table received, so the toggle can redraw from it without
+/// waiting for the next update.
+let lastRoutes = [];
+
+aiRouteToggle.addEventListener('click', () => {
+  showAiRoutes = !showAiRoutes;
+  renderRoutes(lastRoutes);
+});
 const routeStopList = document.getElementById('routeStopList');
 const routeSetButton = document.getElementById('routeSetButton');
 
@@ -1091,10 +1107,17 @@ function applyRouteHighlight(routes) {
 /// numbered badge - and gives the name that booked it top billing, which is
 /// what a second dispatcher needs to see at a glance.
 function renderRoutes(routes) {
-  applyRouteHighlight(routes);
+  lastRoutes = routes;
+  // Timetabled workings run themselves. Drawing their roads over the map by
+  // default buried the one road a dispatcher had actually set under half a
+  // dozen nobody asked about, so they are painted only when asked for.
+  applyRouteHighlight(showAiRoutes ? routes : routes.filter(route => !route.ai));
   routeList.innerHTML = '';
+  aiRouteList.innerHTML = '';
 
   const live = routes.filter(route => route.status !== 'Cleared');
+  const dispatched = live.filter(route => !route.ai);
+  const timetabled = live.filter(route => route.ai);
 
   // A road that has been cleared, or has run its course, is not there to amend
   // any more. Left alone the bar went on offering to update it, and the button
@@ -1108,12 +1131,17 @@ function renderRoutes(routes) {
       + ' this will book a new road for the train chosen.';
   }
 
-  if (live.length === 0) {
+  aiRouteHead.hidden = timetabled.length === 0;
+  aiRouteList.hidden = !showAiRoutes || timetabled.length === 0;
+  aiRouteToggle.textContent = showAiRoutes
+    ? `Hide (${timetabled.length})` : `Show (${timetabled.length})`;
+  aiRouteToggle.setAttribute('aria-expanded', showAiRoutes ? 'true' : 'false');
+
+  if (dispatched.length === 0) {
     const empty = document.createElement('div');
     empty.className = 'routeEmpty';
     empty.textContent = 'No roads set.';
     routeList.appendChild(empty);
-    return;
   }
 
   for (const route of live) {
@@ -1149,19 +1177,24 @@ function renderRoutes(routes) {
     // into the planner, so changing a platform is: edit, swap the call,
     // Set route. Setting a road for a train replaces the one it has, so
     // there is no clearing step and no moment with no road booked.
-    const edit = document.createElement('button');
-    edit.className = 'routeEdit';
-    edit.textContent = 'Edit';
-    edit.title = 'Load this road’s remaining calls into the planner';
-    edit.addEventListener('click', () => editRoute(route));
-    head.appendChild(edit);
+    // A timetabled working lays its own road and lays a new one at every call.
+    // Amending or clearing it would be undone within seconds, so the buttons
+    // that offer to are not put there in the first place.
+    if (!route.ai) {
+      const edit = document.createElement('button');
+      edit.className = 'routeEdit';
+      edit.textContent = 'Edit';
+      edit.title = 'Load this road’s remaining calls into the planner';
+      edit.addEventListener('click', () => editRoute(route));
+      head.appendChild(edit);
 
-    const clear = document.createElement('button');
-    clear.className = 'routeClear';
-    clear.textContent = 'Clear';
-    clear.title = 'Release this road and its junctions';
-    clear.addEventListener('click', () => clearRoute(route.id));
-    head.appendChild(clear);
+      const clear = document.createElement('button');
+      clear.className = 'routeClear';
+      clear.textContent = 'Clear';
+      clear.title = 'Release this road and its junctions';
+      clear.addEventListener('click', () => clearRoute(route.id));
+      head.appendChild(clear);
+    }
     card.appendChild(head);
 
     // Where it is going now, and how far through the booking that is: only the
@@ -1203,7 +1236,7 @@ function renderRoutes(routes) {
       card.appendChild(note);
     }
 
-    routeList.appendChild(card);
+    (route.ai ? aiRouteList : routeList).appendChild(card);
   }
 }
 
@@ -1793,9 +1826,12 @@ function updateCouplingControls(carData) {
   const carsInRear = carData.carsInRear;
 
   locoControlCoupleButton.disabled = !canCouple;
-  locoControlUncoupleButton.disabled = carsInFront == 0 && carsInRear && 0;
+  const totalCars = carsInFront + carsInRear;
+  locoControlUncoupleButton.disabled = totalCars === 0;
 
-  if (locoControlUncoupleSelect.childElementCount == carsInFront + carsInRear) {
+  if (locoControlUncoupleSelect.childElementCount === totalCars
+    && (totalCars === 0
+      || locoControlUncoupleSelect.firstElementChild.value === String(carsInFront || -1))) {
     return;
   }
 

@@ -128,6 +128,12 @@ namespace DvMod.RemoteDispatch
             public List<RailTrack> tracks = new List<RailTrack>();
         }
 
+        /// The IDs of Passenger Jobs' rural platforms, or nothing when that mod
+        /// is not installed. Discovery walks its live controllers, so this is
+        /// asked once and kept by the caller rather than polled.
+        public static List<string> RegionalStationIds() =>
+            PassengerRegionalStations().Select(station => station.id).ToList();
+
         public static bool TryRegionalStation(
             string stationId, out List<RailTrack> tracks, out World.Position center)
         {

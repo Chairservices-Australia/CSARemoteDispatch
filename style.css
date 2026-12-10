@@ -761,8 +761,37 @@ body.theme-dark .followControl a.followControlButton.active svg {
   margin-top: 12px;
 }
 
-#routeList {
+#routeList,
+#aiRouteList {
   font-size: 12px;
+}
+
+/* Timetabled workings are kept apart from the roads a dispatcher set, and
+ * folded away until asked for: they run themselves, and a handful of them
+ * would otherwise bury the one road somebody is actually working.          */
+.routeAiToggle {
+  margin-left: auto;
+  background: none;
+  border: 1px solid var(--rd-border);
+  border-radius: 3px;
+  color: var(--rd-text-muted);
+  cursor: pointer;
+  font-size: 11px;
+  padding: 1px 8px;
+}
+
+.routeAiToggle:hover {
+  color: var(--rd-text);
+}
+
+#aiRouteHead {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+#aiRouteHead[hidden] {
+  display: none;
 }
 
 .routeEmpty {

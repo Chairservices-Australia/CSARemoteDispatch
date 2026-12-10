@@ -73,7 +73,7 @@ namespace DvMod.RemoteDispatch
         /// Tracks resampled per frame while the map's geometry is built.
         private const int TracksPerFrame = 64;
 
-        private static Task<string>? generation;
+        private static TaskCompletionSource<string>? generation;
 
         /// The geometry the map is drawn from.
         ///
@@ -95,10 +95,10 @@ namespace DvMod.RemoteDispatch
             // Several pages opening at once share one build rather than each
             // starting another pass over every track in the world.
             if (generation != null)
-                return generation;
+                return generation.Task;
 
-            var completion = new TaskCompletionSource<string>();
-            generation = completion.Task;
+            var completion = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+            generation = completion;
             if (!Updater.RunSliced(GenerateTrackPointCoroutine(completion)))
             {
                 generation = null;
@@ -143,8 +143,9 @@ namespace DvMod.RemoteDispatch
             // tracks that no longer exist, and may already have started a
             // replacement. Answer the request that is waiting, but only publish
             // to the cache if what was built still describes the world.
-            if (generation == completion.Task)
-                generation = null;
+            if (generation != completion)
+                yield break;
+            generation = null;
             if (failure != null)
             {
                 completion.SetException(failure);
@@ -163,6 +164,7 @@ namespace DvMod.RemoteDispatch
         {
             trackPointJSON = null;
             cachedTrackVersion = -1;
+            generation?.TrySetCanceled();
             generation = null;
             TrackCatalog.Invalidate();
             Junctions.ResetCache();

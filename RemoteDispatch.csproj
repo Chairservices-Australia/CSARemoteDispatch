@@ -11,6 +11,12 @@
   <ItemGroup>
     <PackageReference Include="Krafs.Publicizer" Version="2.2.1"/>
     <Publicize Include="Assembly-CSharp" IncludeCompilerGeneratedMembers="false"/>
+    <!-- For LocoSim.Implementations.PortReference.port. A PortReference carries
+         a local reference name, not the "component.port" ID the flow is keyed
+         by, so the port behind one cannot be looked up - it has to be read off
+         the reference itself. Without this the cylinder cocks and the injector
+         resolve to nothing and the fireman cannot work them. -->
+    <Publicize Include="DV.Simulation" IncludeCompilerGeneratedMembers="false"/>
   </ItemGroup>
 
   <ItemGroup>

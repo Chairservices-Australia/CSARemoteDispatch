@@ -52,6 +52,24 @@ namespace DvMod.RemoteDispatch
                             catch (Exception e)
                             {
                                 Main.DebugLog(() => $"Exception while handling HTTP request ({context.Request.Url}): {e}");
+                                try
+                                {
+                                    if (e is OperationCanceledException)
+                                        RenderError(context, 503, "The dispatch world is shutting down.");
+                                    else
+                                        RenderError(context, 500, "The dispatch request failed.");
+                                }
+                                catch (ObjectDisposedException)
+                                {
+                                }
+                                catch (InvalidOperationException)
+                                {
+                                    context.Response.Abort();
+                                }
+                                catch (HttpListenerException)
+                                {
+                                    context.Response.Abort();
+                                }
                             }
                         });
                     }
@@ -61,9 +79,9 @@ namespace DvMod.RemoteDispatch
                         RenderEmpty(context, 401);
                     }
                 }
-                catch (ObjectDisposedException e) when (e.ObjectName == "listener")
+                catch (ObjectDisposedException)
                 {
-                    // ignore when OnDestroy() is called to shutdown the server
+                    break;
                 }
                 catch (HttpListenerException) when (!listener.IsListening)
                 {
@@ -79,12 +97,7 @@ namespace DvMod.RemoteDispatch
 
         public void OnDestroy()
         {
-            if (listener.IsListening)
-            {
-                Main.DebugLog(() => "Stopping HTTP server");
-                listener.Stop();
-                listener.Prefixes.Clear();
-            }
+            listener.Close();
         }
 
         private static bool CheckAuthentication(HttpListenerContext context)
@@ -149,6 +162,9 @@ namespace DvMod.RemoteDispatch
             case "mapOverlay":
                 await HandleMapOverlayRequest(context).ConfigureAwait(false);
                 break;
+            case "aiTrain":
+                await HandleAiTrainRequest(context).ConfigureAwait(false);
+                break;
             case "station":
                 Render200(context, ContentTypes.Json, await Updater.RunOnMainThread(
                     Stations.GetStationJSON).ConfigureAwait(false));
@@ -199,21 +215,20 @@ namespace DvMod.RemoteDispatch
             if (segments.Length == 4 && segments[3] == "control" && context.Request.HttpMethod == "POST")
             {
                 var carGuid = segments[2].TrimEnd('/');
-                var controller = LocoControl.GetLocoController(carGuid);
-                if (controller == null)
-                {
-                    RenderEmpty(context, 404);
-                    return;
-                }
                 if (!Main.settings.permissions.HasLocoControlPermission(context.User.Identity.Name))
                 {
                     RenderEmpty(context, 403);
                     return;
                 }
-                var success = await Updater.RunOnMainThread(() =>
-                    LocoControl.RunCommand(controller, context.Request.QueryString)
-                ).ConfigureAwait(false);
-                RenderEmpty(context, success ? 204 : 400);
+                var query = context.Request.QueryString;
+                var status = await Updater.RunOnMainThread(() =>
+                {
+                    var controller = LocoControl.GetLocoController(carGuid);
+                    if (controller == null)
+                        return 404;
+                    return LocoControl.RunCommand(controller, query) ? 204 : 400;
+                }).ConfigureAwait(false);
+                RenderEmpty(context, status);
                 return;
             }
             RenderEmpty(context, 404);
@@ -237,11 +252,79 @@ namespace DvMod.RemoteDispatch
             return junctionId >= 0 && junctionId < RailTrackRegistry.Instance.OrderedJunctions.Length;
         }
 
-        /// GET  /route                       list active routes
-        /// POST /route/{trainsetId-or-carGuid}/{stops} plan and set a route,
-        ///      where {stops} is one destination or several separated by "|".
-        ///      A destination is a track ID or a junction ("J-482").
-        /// POST /route/{routeId}/clear        release a route and its junctions
+        /// Ambient workings: what is running, and putting one somewhere on
+        /// purpose.
+        ///
+        /// The scheduler decides where these start, which is no help when you
+        /// want to stand at a particular platform and watch one work. A spawn
+        /// can be asked for at a named road instead:
+        ///
+        ///     GET  /aiTrain                      what is running now
+        ///     POST /aiTrain/spawn?origin=HB-F4SP put one there
+        ///     POST /aiTrain/{id}/remove          take one away
+        private static async Task HandleAiTrainRequest(HttpListenerContext context)
+        {
+            var segments = context.Request.Url.Segments;
+            var post = context.Request.HttpMethod == "POST";
+
+            if (segments.Length == 2 && context.Request.HttpMethod == "GET")
+            {
+                Render200(context, ContentTypes.Json, await Updater.RunOnMainThread(
+                    () => AiTrains.StatusJson().ToString(Formatting.None)).ConfigureAwait(false));
+                return;
+            }
+
+            if (post && !Main.settings.permissions.HasJunctionPermission(context.User.Identity.Name))
+            {
+                RenderError(context, 403, "Junction permission is required to manage ambient trains.");
+                return;
+            }
+
+            if (segments.Length == 3 && post && segments[2].TrimEnd('/') == "spawn")
+            {
+                var origin = context.Request.QueryString.Get("origin");
+                var result = await Updater.RunOnMainThread(() =>
+                {
+                    if (!AiTrains.Enabled)
+                        return "Ambient trains are turned off.";
+                    if (AiTrains.Count >= AiTrains.Capacity)
+                        return "The ambient train limit has been reached.";
+                    var train = AiTrains.Spawn(new System.Random(), origin);
+                    return train == null
+                        ? "Nothing spawned. The road may be occupied, too short, or not a"
+                            + " passenger road. Turn on logging for the reason."
+                        : $"Spawned {train.id}: {train.cars.Count} cars, calling at "
+                            + string.Join(", ", train.stops.ToArray());
+                }).ConfigureAwait(false);
+                Render200(context, ContentTypes.Json,
+                    new JObject(new JProperty("result", result)).ToString(Formatting.None));
+                return;
+            }
+
+            if (segments.Length == 4 && post && segments[3].TrimEnd('/') == "remove")
+            {
+                var id = segments[2].TrimEnd('/');
+                var removed = await Updater.RunOnMainThread(() =>
+                {
+                    var train = AiTrains.All.FirstOrDefault(item => item.id == id);
+                    if (train == null)
+                        return false;
+                    AiTrains.Despawn(train);
+                    return true;
+                }).ConfigureAwait(false);
+                if (removed)
+                    Render200(context, ContentTypes.Json,
+                        new JObject(new JProperty("result", "Removed " + id)).ToString(Formatting.None));
+                else
+                    RenderError(context, 404, "No ambient working \"" + id + "\".");
+                return;
+            }
+
+            RenderEmpty(context, 404);
+        }
+
+        /// GET /route lists routes; POST /route/{train}/{stops} sets a route.
+        /// POST /route/{routeId}/clear releases a dispatcher's route.
         private static async Task HandleRouteRequest(HttpListenerContext context)
         {
             var url = context.Request.Url;
@@ -272,10 +355,12 @@ namespace DvMod.RemoteDispatch
                 {
                     var routesJson = await Updater.RunOnMainThread(() =>
                     {
-                        Routing.ClearRoute(first);
-                        return Routing.AllRoutesJson();
+                        return Routing.ClearDispatchedRoute(first) ? Routing.AllRoutesJson() : null;
                     }).ConfigureAwait(false);
-                    Render200(context, ContentTypes.Json, routesJson);
+                    if (routesJson == null)
+                        RenderError(context, 409, "Ambient trains manage their own roads.");
+                    else
+                        Render200(context, ContentTypes.Json, routesJson);
                     return;
                 }
 
@@ -374,7 +459,8 @@ namespace DvMod.RemoteDispatch
                 break;
             case 4:
                 var junctionIdString = url.Segments[2].TrimEnd('/');
-                if (int.TryParse(junctionIdString, out var junctionId) && url.Segments[3] == "toggle" && IsValidJunctionId(junctionId))
+                if (context.Request.HttpMethod == "POST" && url.Segments[3] == "toggle"
+                    && int.TryParse(junctionIdString, out var junctionId))
                 {
                     if (!Main.settings.permissions.HasJunctionPermission(context.User.Identity.Name))
                     {
@@ -382,26 +468,26 @@ namespace DvMod.RemoteDispatch
                             + "in the CSA Remote Dispatch settings in Unity Mod Manager.");
                         return;
                     }
-                    var junctionBlocked = false;
-                    var newSelectedBranch = await Updater.RunOnMainThread(() =>
+                    var result = await Updater.RunOnMainThread(() =>
                     {
+                        if (!IsValidJunctionId(junctionId))
+                            return (status: 404, branch: (byte)0);
                         var junction = RailTrackRegistry.Instance.OrderedJunctions[junctionId];
                         if (!Occupancy.IsJunctionClear(junction))
                         {
-                            junctionBlocked = true;
                             Main.DebugLog(() => $"Refusing to toggle occupied J-{junctionId}.");
-                            return junction.selectedBranch;
+                            return (status: 409, branch: junction.selectedBranch);
                         }
                         Main.DebugLog(() => $"Toggling J-{junctionId}.");
                         junction.Switch(Junction.SwitchMode.REGULAR);
-                        return junction.selectedBranch;
+                        return (status: 200, branch: junction.selectedBranch);
                     }).ConfigureAwait(false);
-                    if (junctionBlocked)
-                    {
+                    if (result.status == 409)
                         RenderError(context, 409, "Junction is occupied and cannot be switched until it is clear.");
-                        return;
-                    }
-                    Render200(context, new JValue(newSelectedBranch));
+                    else if (result.status == 200)
+                        Render200(context, new JValue(result.branch));
+                    else
+                        RenderEmpty(context, result.status);
                     return;
                 }
                 RenderEmpty(context, 404);

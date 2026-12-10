@@ -20,14 +20,14 @@ namespace DvMod.RemoteDispatch
 
             try
             {
-                var loaded = Settings.Load<Settings>(modEntry);
-                if (loaded.version == modEntry.Info.Version)
-                    settings = loaded;
+                settings = Settings.Load<Settings>(modEntry);
             }
             catch
             {
             }
 
+            Sessions.OnSessionStarted -= RegisterDispatcher;
+            Sessions.OnSessionStarted += RegisterDispatcher;
             mod.OnGUI = OnGUI;
             mod.OnSaveGUI = OnSaveGUI;
             mod.OnToggle = OnToggle;
@@ -44,6 +44,8 @@ namespace DvMod.RemoteDispatch
         {
             settings.Save(modEntry);
         }
+
+        private static void RegisterDispatcher(string username) => settings.permissions.AddUser(username);
 
         private static bool OnToggle(UnityModManager.ModEntry modEntry, bool value)
         {
@@ -105,15 +107,23 @@ namespace DvMod.RemoteDispatch
 
         private static void Start()
         {
+            Updater.Create();
             RouteNetwork.Initialise();
             HttpServer.Create();
             SignalHud.Create();
-            Updater.Create();
             CarUpdater.Start();
         }
 
         private static void Stop()
         {
+            // Ambient workings are not part of the world's state, so a mod being
+            // turned off takes them with it. On world unload the cars are
+            // already being destroyed and the roster is only dropped: asking the
+            // spawner to delete them would reach into a scene that is going.
+            if (AiTrains.Count > 0 && !UnloadWatcher.isUnloading && !UnloadWatcher.isQuitting
+                && RouteNetwork.IsAuthority)
+                AiTrains.DespawnAll();
+            AiTrains.Reset();
             CarUpdater.Stop();
             Updater.Destroy();
             HttpServer.Destroy();

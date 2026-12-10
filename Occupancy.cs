@@ -140,7 +140,7 @@ namespace DvMod.RemoteDispatch
             // frame, however recently.
             EnsureIndex(0f);
 
-            var junctionPosition = junction.position;
+            var junctionPosition = junction.position - WorldMover.currentMove;
             var center = GridCell(junctionPosition);
             for (var x = center.x - 1; x <= center.x + 1; x++)
             {

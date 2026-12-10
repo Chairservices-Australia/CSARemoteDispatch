@@ -12,16 +12,28 @@ namespace DvMod.RemoteDispatch
     {
         private static int mainThreadId;
         private static Updater? instance;
+        private static readonly object instanceLock = new object();
+        private readonly ConcurrentQueue<(Action Run, Action Cancel)> taskQueue =
+            new ConcurrentQueue<(Action, Action)>();
+
+        private void Awake()
+        {
+            lock (instanceLock)
+            {
+                mainThreadId = Thread.CurrentThread.ManagedThreadId;
+                instance = this;
+            }
+        }
 
         public void Start()
         {
-            mainThreadId = Thread.CurrentThread.ManagedThreadId;
-            instance = this;
             StartCoroutine(CheckPlayerTransformCoro());
             StartCoroutine(CheckTrainsetsCoro());
             StartCoroutine(DeferredEventsCoro());
             StartCoroutine(Routing.RetryPendingCoroutine());
             StartCoroutine(SpeedSigns.DiscoveryCoroutine());
+            StartCoroutine(AiTrainsCoro());
+            StartCoroutine(AiDriversCoro());
             SceneManager.sceneLoaded += OnSceneLoaded;
             SceneManager.sceneUnloaded += OnSceneUnloaded;
             for (var i = 0; i < SceneManager.sceneCount; i++)
@@ -36,6 +48,7 @@ namespace DvMod.RemoteDispatch
 
         private void OnDestroy()
         {
+            StopAcceptingWork();
             SceneManager.sceneLoaded -= OnSceneLoaded;
             SceneManager.sceneUnloaded -= OnSceneUnloaded;
         }
@@ -54,12 +67,27 @@ namespace DvMod.RemoteDispatch
 
         public static void Destroy()
         {
-            instance = null;
+            if (instance != null)
+            {
+                instance.StopAllCoroutines();
+                instance.StopAcceptingWork();
+            }
             if (rootObject != null)
             {
                 GameObject.Destroy(rootObject);
                 rootObject = null;
             }
+        }
+
+        private void StopAcceptingWork()
+        {
+            lock (instanceLock)
+            {
+                if (ReferenceEquals(instance, this))
+                    instance = null;
+            }
+            while (taskQueue.TryDequeue(out var work))
+                work.Cancel();
         }
 
         /// Run work that has to happen on the game thread but is too big for one
@@ -103,6 +131,37 @@ namespace DvMod.RemoteDispatch
             }
         }
 
+        /// Ambient passenger workings: retire the finished, top up the roster.
+        ///
+        /// Slow on purpose. Nothing here is urgent - a working runs for minutes
+        /// - and the route table it reads is itself only advanced once a
+        /// second, so a faster pass would only re-read the same answer.
+        private IEnumerator AiTrainsCoro()
+        {
+            var wait = WaitFor.Seconds(5f);
+            while (true)
+            {
+                yield return wait;
+                AiTrains.Supervise();
+            }
+        }
+
+        /// The regulator and brake on every ambient working.
+        ///
+        /// Four times a second. Faster buys nothing - a train takes hundreds of
+        /// metres to answer a control - and the signal reading this does per
+        /// train is a walk along the road ahead, which is the one genuinely
+        /// expensive thing these cost.
+        private IEnumerator AiDriversCoro()
+        {
+            var wait = WaitFor.Seconds(0.25f);
+            while (true)
+            {
+                yield return wait;
+                AiDrivers.Tick();
+            }
+        }
+
         private IEnumerator DeferredEventsCoro()
         {
             while (true)
@@ -110,65 +169,51 @@ namespace DvMod.RemoteDispatch
                 // A burst of HTTP/network work must not monopolize a frame.
                 // Remaining actions stay queued for the next frame.
                 var remaining = 64;
-                while (remaining-- > 0 && taskQueue.TryDequeue(out var action))
-                    action();
+                while (remaining-- > 0 && taskQueue.TryDequeue(out var work))
+                    work.Run();
                 yield return null;
             }
         }
 
-        private static readonly ConcurrentQueue<Action> taskQueue = new ConcurrentQueue<Action>();
-
-        public static Task RunOnMainThread(Action action)
+        public static Task RunOnMainThread(Action action) => RunOnMainThread(() =>
         {
-            if (Thread.CurrentThread.ManagedThreadId == mainThreadId)
-            {
-                action();
-                return Task.CompletedTask;
-            }
-            var tcs = new TaskCompletionSource<bool>();
-            taskQueue.Enqueue(() =>
-            {
-                try
-                {
-                    action();
-                    tcs.SetResult(true);
-                }
-                catch (Exception e)
-                {
-                    tcs.SetException(e);
-                }
-            });
-            return tcs.Task;
-        }
+            action();
+            return true;
+        });
 
         public static Task<T> RunOnMainThread<T>(Func<T> func)
         {
-            if (Thread.CurrentThread.ManagedThreadId == mainThreadId)
+            lock (instanceLock)
             {
-                try
+                if (ReferenceEquals(instance, null))
+                    return Task.FromException<T>(new OperationCanceledException("The dispatch world is unavailable."));
+                if (Thread.CurrentThread.ManagedThreadId != mainThreadId)
                 {
-                    return Task.FromResult(func());
-                }
-                catch (Exception e)
-                {
-                    var failed = new TaskCompletionSource<T>();
-                    failed.SetException(e);
-                    return failed.Task;
+                    var tcs = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
+                    instance!.taskQueue.Enqueue((
+                        () =>
+                        {
+                            try
+                            {
+                                tcs.SetResult(func());
+                            }
+                            catch (Exception e)
+                            {
+                                tcs.SetException(e);
+                            }
+                        },
+                        () => tcs.SetCanceled()));
+                    return tcs.Task;
                 }
             }
-            var tcs = new TaskCompletionSource<T>();
-            taskQueue.Enqueue(() =>
+            try
             {
-                try
-                {
-                    tcs.SetResult(func());
-                }
-                catch (Exception e)
-                {
-                    tcs.SetException(e);
-                }
-            });
-            return tcs.Task;
+                return Task.FromResult(func());
+            }
+            catch (Exception e)
+            {
+                return Task.FromException<T>(e);
+            }
         }
     }
 }

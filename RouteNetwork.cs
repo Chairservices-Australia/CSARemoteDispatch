@@ -268,17 +268,18 @@ namespace DvMod.RemoteDispatch
         {
             // Packets arrive off the network thread; touching junctions, signals
             // or the route table has to happen where the rest of the game runs.
-            var trainsetId = packet.trainsetId;
-            var trainCarGuid = packet.trainCarGuid;
-            ResolveHostTrain(packet.trainCarNetId, ref trainsetId, ref trainCarGuid);
             var trackId = packet.destinationTrackId;
-            if ((trainsetId < 0 && string.IsNullOrEmpty(trainCarGuid))
-                || string.IsNullOrWhiteSpace(trackId) || trackId.Length > 256
-                || trainCarGuid.Length > 128)
+            if (string.IsNullOrWhiteSpace(trackId) || trackId.Length > 256
+                || (packet.trainCarGuid?.Length ?? 0) > 128)
                 return;
             var who = sender?.DisplayName ?? "a player";
             Updater.RunOnMainThread(() =>
             {
+                var trainsetId = packet.trainsetId;
+                var trainCarGuid = packet.trainCarGuid ?? "";
+                ResolveHostTrain(packet.trainCarNetId, ref trainsetId, ref trainCarGuid);
+                if (trainsetId < 0 && string.IsNullOrEmpty(trainCarGuid))
+                    return;
                 Routing.SetRouteAsAuthority(trainsetId, trainCarGuid, trackId, who);
                 Routing.PublishRoutes();
             });
@@ -321,7 +322,7 @@ namespace DvMod.RemoteDispatch
             var routeId = packet.routeId;
             Updater.RunOnMainThread(() =>
             {
-                Routing.ClearRoute(routeId);
+                Routing.ClearDispatchedRoute(routeId);
                 Routing.PublishRoutes();
             });
         }
